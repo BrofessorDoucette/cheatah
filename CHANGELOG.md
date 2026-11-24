@@ -14,6 +14,9 @@ changes between releases.
   function nothing calls is instantiated from its parameter annotations. Nothing is written
   to disk (`--stdin` takes an unsaved buffer), and the compiler it starts is supervised: its
   own process group, a `--timeout`, and it is ended when purrc is told to stop.
+  `--prelude-cache <dir>` keeps the program's `#include` block precompiled, checked against
+  every header it was built from before each use: a run takes a third to a fifth of the time
+  and prints the same document.
   See [purrc → Types for editors](docs/purrc.md).
 - **VS Code extension: C++ types and supervised processes.** Inline type hints and hover types
   from `purrc --types`; one supervised runner for every process the extension starts; live

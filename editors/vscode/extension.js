@@ -1824,6 +1824,11 @@ function runDiagnostics(document) {
 // — and answers in JSON: every variable, where it is declared, where it stops being visible,
 // and the type(s) the backend named. Nothing here infers or guesses a type.
 const typeInfo = new Map();             // document key -> { version, functions, variables }
+// Where purrc keeps a program's headers precompiled between runs (its --prelude-cache): a
+// directory in the extension's own storage, which VS Code removes when the extension is
+// uninstalled. Most of a types run is re-reading those headers; with the cache a run takes a
+// fraction of the time. Null if the editor gave us no storage — purrc then runs without one.
+let preludeCacheDir = null;
 const hintsChanged = new vscode.EventEmitter();
 const HINT_KINDS = new Set(["let", "for", "with"]);   // declarations that get an inline hint
 const MAX_HOVER_TYPES = 6;
@@ -1869,6 +1874,7 @@ function runTypes(document) {
   const version = document.version;
   const args = ["--types", document.uri.fsPath, "--stdin"];
   for (const root of importRootsFor(document)) args.push("--import-root", root);
+  if (preludeCacheDir) args.push("--prelude-cache", preludeCacheDir);
   runner.submit("types", key, { command: purrc, args, input: document.getText() }).then((result) => {
     if (!result || document.isClosed || document.version !== version) return;
     // No answer (stopped, purrc missing, the .purr does not parse yet): keep the last one.
@@ -2023,6 +2029,14 @@ function activate(context) {
   loadDb(context);
   sweepStaleSessions();
   runner = new ProcessRunner();
+  preludeCacheDir = null;
+  if (context.globalStorageUri) {
+    const dir = path.join(context.globalStorageUri.fsPath, "prelude");
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      preludeCacheDir = dir;
+    } catch (_e) { /* no cache: every run reads the headers itself */ }
+  }
   diagnostics = vscode.languages.createDiagnosticCollection("cheatah");
   context.subscriptions.push(
     diagnostics,

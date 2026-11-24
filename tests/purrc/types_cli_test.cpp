@@ -58,7 +58,7 @@ bool has(const std::string& text, const std::string& needle) { return text.find(
 TEST(CliTypes, UsageDocumentsTheMode) {
     const Proc r = run(PURRC + " --help");
     EXPECT_EQ(r.code, 0);
-    for (const char* flag : {"--types", "--stdin", "--timeout"}) EXPECT_TRUE(has(r.out, flag)) << flag;
+    for (const char* flag : {"--types", "--stdin", "--timeout", "--prelude-cache"}) EXPECT_TRUE(has(r.out, flag)) << flag;
 }
 
 TEST(CliTypes, LiteralsReportWhatTheBackendDeduced) {
@@ -300,16 +300,22 @@ public:
     HungCompiler(const HungCompiler&) = delete;
     HungCompiler& operator=(const HungCompiler&) = delete;
 
-    // Start `purrc --types` (output discarded) and return its pid.
-    pid_t start(const std::string& timeout_seconds) const {
+    // Start `purrc --types` (output discarded) and return its pid. @p extra are further purrc
+    // arguments.
+    pid_t start(const std::string& timeout_seconds, const std::vector<std::string>& extra = {}) const {
+        std::vector<std::string> args = {PURRC, "--types", input_, "--timeout", timeout_seconds,
+                                         "--cxxflag", "-include", "--cxxflag", fifo_};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::vector<char*> argv;
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
         const pid_t pid = ::fork();
         if (pid == 0) {
             const int null = ::open("/dev/null", O_RDWR);
             ::dup2(null, 0);
             ::dup2(null, 1);
             ::dup2(null, 2);
-            ::execl(PURRC.c_str(), PURRC.c_str(), "--types", input_.c_str(), "--timeout", timeout_seconds.c_str(),
-                    "--cxxflag", "-include", "--cxxflag", fifo_.c_str(), static_cast<char*>(nullptr));
+            ::execv(PURRC.c_str(), argv.data());
             ::_exit(126);
         }
         return pid;
@@ -417,4 +423,210 @@ TEST(CliTypes, TheHangIsRealWithoutSupervision) {
     ASSERT_NE(wait_status(purrc, 15000), -1);
     EXPECT_TRUE(hung.compiler_alive()) << "an unsupervised compiler died by itself: the hang is not a hang";
     std::filesystem::remove(input + ".check.gen.cpp");   // what the killed --check left behind
+}
+
+// ---- --prelude-cache: the program's #include block, precompiled once ----------------------
+//
+// Most of a types run is the backend re-reading the same headers. With a cache directory purrc
+// precompiles that block once and later runs start from it. What must hold: the answer never
+// changes, an edited header is noticed, the cache stays small, and an interrupted build leaves
+// nothing a later run could mistake for a finished one.
+
+namespace {
+
+namespace fs = std::filesystem;
+
+fs::path fresh_dir(const std::string& name) {
+    const fs::path dir = fs::path(PURR_TEST_TMP) / name;
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+// The names in @p cache that are finished entries (32 hex digits) or, with @p temporary,
+// builds in progress (`tmp-…`).
+std::vector<std::string> cache_names(const fs::path& cache, bool temporary = false) {
+    std::vector<std::string> names;
+    for (const auto& e : fs::directory_iterator(cache)) {
+        const std::string name = e.path().filename().string();
+        const bool is_tmp = name.starts_with("tmp-");
+        const bool is_entry = name.size() == 32 && name.find_first_not_of("0123456789abcdef") == std::string::npos;
+        if (temporary ? is_tmp : is_entry) names.push_back(name);
+    }
+    std::ranges::sort(names);
+    return names;
+}
+
+// The precompiled header inside entry @p name (clang writes a .pch, GCC a .gch).
+fs::path prelude_file(const fs::path& cache, const std::string& name) {
+    for (const auto& e : fs::directory_iterator(cache / name)) {
+        const std::string ext = e.path().extension().string();
+        if (ext == ".pch" || ext == ".gch") return e.path();
+    }
+    return {};
+}
+
+// A one-function user module beside a program that asks for the function's result type.
+struct ModuleProgram {
+    fs::path dir;
+    fs::path header;
+    std::string input;
+    explicit ModuleProgram(const std::string& name) : dir(fresh_dir(name)), header(dir / "mymod.hpp") {
+        input = (dir / "prog.purr").string();
+        std::ofstream(input) << "import mymod\nlet v = mymod.f()\n";
+        returns("long long");
+    }
+    // Rewrite the header so f() returns @p type. The text is padded to a FIXED length, so a
+    // test can change what the header says without changing its size.
+    void returns(const std::string& type) const {
+        std::string decl = "inline " + type + " f() { return 1; }";
+        decl.resize(48, ' ');
+        std::ofstream(header) << "#pragma once\nnamespace cheatah::mymod { " << decl << " }\n";
+    }
+    std::string types(const std::string& extra = "") const {
+        const Proc r = run(PURRC + " --types \"" + input + "\" " + extra + " 2>/dev/null");
+        EXPECT_EQ(r.code, 0) << extra;
+        return entry(r.out, "v", 2);
+    }
+};
+
+}  // namespace
+
+TEST(CliTypes, APreludeCacheNeverChangesTheAnswer) {
+    const fs::path cache = fresh_dir("types_prelude_same");
+    const std::string cmd = PURRC + " --types \"" + std::string(TYPES_FIXTURE_DIR) + "/sample.purr\"";
+    const std::string cached = cmd + " --prelude-cache \"" + cache.string() + "\" 2>/dev/null";
+    const Proc plain = run(cmd + " 2>/dev/null");
+    ASSERT_EQ(plain.code, 0);
+    ASSERT_FALSE(plain.out.empty());
+
+    const Proc miss = run(cached);   // nothing cached yet: this run builds the prelude
+    EXPECT_EQ(miss.code, 0);
+    EXPECT_EQ(miss.out, plain.out);
+    const std::vector<std::string> entries = cache_names(cache);
+    ASSERT_EQ(entries.size(), 1U);
+    const fs::path prelude = prelude_file(cache, entries[0]);
+    ASSERT_FALSE(prelude.empty()) << "the entry holds no precompiled header";
+    const auto built = fs::last_write_time(prelude);
+
+    const Proc hit = run(cached);    // the same program again: nothing to build
+    EXPECT_EQ(hit.code, 0);
+    EXPECT_EQ(hit.out, plain.out);
+    EXPECT_EQ(cache_names(cache), entries);
+    EXPECT_EQ(fs::last_write_time(prelude), built) << "a hit rebuilt the prelude";
+    EXPECT_TRUE(cache_names(cache, /*temporary=*/true).empty()) << "a finished run left a build directory";
+}
+
+// Proof that a hit really starts from the prelude. A header is validated by size and
+// modification time, like any build cache does; change what it SAYS while keeping both, and the
+// cached run still answers from the prelude while an uncached run reads the new text.
+TEST(CliTypes, AHitReadsThePreludeNotTheHeaders) {
+    const ModuleProgram p("types_prelude_hit");
+    const fs::path cache = fresh_dir("types_prelude_hit_cache");
+    const std::string cached = "--prelude-cache \"" + cache.string() + "\"";
+    EXPECT_TRUE(has(p.types(cached), "\"types\": [\"long long\"]"));
+
+    const auto stamp = fs::last_write_time(p.header);
+    const auto size = fs::file_size(p.header);
+    p.returns("double");
+    fs::last_write_time(p.header, stamp);
+    ASSERT_EQ(fs::file_size(p.header), size);
+
+    EXPECT_TRUE(has(p.types(), "\"types\": [\"double\"]")) << "nothing to test: the header did not change";
+    EXPECT_TRUE(has(p.types(cached), "\"types\": [\"long long\"]")) << "the cached run did not use the prelude";
+}
+
+// The case that matters: a header really edited. GCC would use the stale prelude without a word
+// and report the old type, so purrc checks every header the prelude read before using it.
+TEST(CliTypes, AnEditedHeaderRebuildsThePrelude) {
+    const ModuleProgram p("types_prelude_edit");
+    const fs::path cache = fresh_dir("types_prelude_edit_cache");
+    const std::string cached = "--prelude-cache \"" + cache.string() + "\"";
+    EXPECT_TRUE(has(p.types(cached), "\"types\": [\"long long\"]"));
+    const std::vector<std::string> entries = cache_names(cache);
+    ASSERT_EQ(entries.size(), 1U);
+    const auto built = fs::last_write_time(prelude_file(cache, entries[0]));
+
+    const auto stamp = fs::last_write_time(p.header);
+    p.returns("double");
+    fs::last_write_time(p.header, stamp + std::chrono::seconds(2));   // an edit, whatever the clock's grain
+
+    EXPECT_TRUE(has(p.types(cached), "\"types\": [\"double\"]")) << "a stale prelude answered";
+    EXPECT_EQ(cache_names(cache), entries) << "the same program must reuse its entry, not add one";
+    EXPECT_NE(fs::last_write_time(prelude_file(cache, entries[0])), built) << "the prelude was not rebuilt";
+    EXPECT_TRUE(has(p.types(cached), "\"types\": [\"double\"]"));    // and the rebuilt one is right
+}
+
+TEST(CliTypes, ThePreludeCacheKeepsTheFourMostRecentlyUsed) {
+    const fs::path cache = fresh_dir("types_prelude_lru");
+    const std::string input = write_purr("types_prelude_lru_prog", "let x = 1\n");
+    // Each -D makes a different flag list, hence a different prelude.
+    const auto use = [&](int variant) {
+        const std::vector<std::string> before = cache_names(cache);
+        const Proc r = run(PURRC + " --types \"" + input + "\" --prelude-cache \"" + cache.string() +
+                           "\" --cxxflag -DPRELUDE_VARIANT=" + std::to_string(variant) + " 2>/dev/null");
+        EXPECT_EQ(r.code, 0) << variant;
+        std::vector<std::string> added;
+        for (const std::string& n : cache_names(cache))
+            if (std::ranges::find(before, n) == before.end()) added.push_back(n);
+        return added.size() == 1 ? added[0] : std::string();   // "" on a hit
+    };
+    std::vector<std::string> made;
+    for (int v = 0; v < 4; ++v) made.push_back(use(v));
+    for (const std::string& m : made) ASSERT_FALSE(m.empty());
+    EXPECT_EQ(cache_names(cache).size(), 4U);
+
+    EXPECT_EQ(use(0), "") << "variant 0 should have been a hit";    // now 1 is the least recently used
+    made.push_back(use(4));                                         // a fifth prelude: one must go
+    ASSERT_FALSE(made[4].empty());
+
+    const std::vector<std::string> left = cache_names(cache);
+    EXPECT_EQ(left.size(), 4U);
+    const auto kept = [&](int v) { return std::ranges::find(left, made[static_cast<std::size_t>(v)]) != left.end(); };
+    EXPECT_FALSE(kept(1)) << "the least recently used prelude was kept";
+    EXPECT_TRUE(kept(0)) << "a prelude used a moment ago was evicted";
+    EXPECT_TRUE(kept(2) && kept(3) && kept(4));
+}
+
+TEST(CliTypes, AnInterruptedPreludeBuildLeavesNothingUsable) {
+    const HungCompiler hung("prelude");
+    const fs::path cache = fresh_dir("types_prelude_killed");
+    const std::vector<std::string> with_cache = {"--prelude-cache", cache.string()};
+
+    // 1. The build runs out of time: purrc says so and clears up after itself.
+    pid_t purrc = hung.start("1", with_cache);
+    ASSERT_GT(purrc, 0);
+    int status = wait_status(purrc, 30000);
+    ASSERT_NE(status, -1);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 3);
+    EXPECT_TRUE(hung.wait_compiler(false, 10000));
+    EXPECT_TRUE(cache_names(cache).empty()) << "a timed-out build produced an entry";
+    EXPECT_TRUE(cache_names(cache, /*temporary=*/true).empty()) << "a timed-out build left its directory";
+
+    // 2. purrc itself is stopped mid-build: it cannot clear up, so its build directory stays —
+    //    under a temporary name no run will ever use.
+    purrc = hung.start("60", with_cache);
+    ASSERT_GT(purrc, 0);
+    ASSERT_TRUE(hung.wait_compiler(true, 20000)) << "the backend never started, so nothing was tested";
+    ASSERT_EQ(::kill(purrc, SIGTERM), 0);
+    ASSERT_NE(wait_status(purrc, 15000), -1);
+    EXPECT_TRUE(hung.wait_compiler(false, 10000));
+    EXPECT_TRUE(cache_names(cache).empty()) << "an interrupted build produced an entry";
+    EXPECT_EQ(cache_names(cache, /*temporary=*/true).size(), 1U);
+
+    // 3. The next ordinary run sweeps what the dead one left, and builds its own.
+    const std::string input = write_purr("types_prelude_after_kill", "let x = 2.5\n");
+    const Proc r = run(PURRC + " --types \"" + input + "\" --prelude-cache \"" + cache.string() + "\" 2>/dev/null");
+    EXPECT_EQ(r.code, 0);
+    EXPECT_TRUE(has(entry(r.out, "x", 1), "\"types\": [\"double\"]")) << r.out;
+    EXPECT_TRUE(cache_names(cache, /*temporary=*/true).empty()) << "the dead run's build directory was not swept";
+    EXPECT_EQ(cache_names(cache).size(), 1U);
+}
+
+TEST(CliTypes, APreludeCacheOnlyMakesSenseForTypes) {
+    const std::string input = write_purr("types_prelude_misuse", "let x = 1\n");
+    const Proc r = run(PURRC + " --check \"" + input + "\" --prelude-cache /tmp/nowhere 2>&1");
+    EXPECT_EQ(r.code, 2) << r.out;
+    EXPECT_TRUE(has(r.out, "--prelude-cache")) << r.out;
 }

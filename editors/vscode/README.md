@@ -21,7 +21,8 @@ language (`.purr`).
   hover over any variable, parameters included. The types are not guessed: `purrc --types`
   asks the C++ compiler what it deduced. A variable in a generic function lists one type per
   distinct call; a function nothing calls is typed from its annotations, and says so.
-  Turn it off with `cheatah.types.enable`.
+  Turn it off with `cheatah.types.enable`. The program's headers are kept precompiled in the
+  extension's own storage, so after the first run an update takes a fraction of a second.
 - **Live errors** — the open buffer is type-checked with `purrc --check` as you type.
 - Both of those need the compiler: set `cheatah.purrc` to your `purrc` if it is not on
   `PATH`. Each is one short supervised run — at most one of each at a time, stopped (compiler

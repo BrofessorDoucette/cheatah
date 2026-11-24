@@ -31,6 +31,7 @@
 #else
 #include <chrono>      // the --types backend deadline
 #include <csignal>     // --types ends its backend when purrc itself is told to stop
+#include <filesystem>  // the --types prelude cache
 #include <fcntl.h>     // open with 0600 (restrict the secret key file)
 #include <poll.h>      // feed the --types backend and read it back without blocking on either
 #include <sys/stat.h>
@@ -1118,6 +1119,7 @@ enum class BackendEnd : std::uint8_t { Exited, TimedOut, NotRun };
 
 struct BackendRun {
     BackendEnd end = BackendEnd::NotRun;
+    int exit_code = -1;       // meaningful when end == Exited
     std::string diagnostics;  // everything the backend wrote to stderr
 };
 
@@ -1251,9 +1253,219 @@ BackendRun run_supervised(const std::vector<std::string>& args, const std::strin
         result.end = BackendEnd::TimedOut;
     } else if (reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) != 127) {
         result.end = BackendEnd::Exited;  // 127 is "could not exec" (above, and the shell's convention)
+        result.exit_code = WEXITSTATUS(status);
     }
     g_backend_group = 0;
     return result;
+}
+
+// ---- the precompiled prelude (`--types --prelude-cache <dir>`) -----------------------------
+//
+// Most of a types run is the backend re-reading the same headers — the stdlib prelude and the
+// modules the program imports (84–97% of the run, measured). With a cache directory, that
+// `#include` block is precompiled once and later runs start from it.
+//
+// An ENTRY is a directory named by a hash of everything that decides what the block means: the
+// backend binary, every flag, the working directory, and the block itself. It holds the
+// precompiled header and a MANIFEST of every file the backend read to build it, with its size
+// and modification time. The manifest is checked before every use: GCC will use a precompiled
+// header whose sources have since changed without a word, and would report the old types.
+//
+// An entry is built in a `tmp-<pid>-…` directory and RENAMED into place, so no run ever sees
+// a half-built one. An interrupted build leaves only that temporary directory, which the next
+// run removes once its process is gone. The kMaxPreludes most recently used entries are kept.
+namespace fs = std::filesystem;
+
+constexpr std::size_t kMaxPreludes = 4;
+#if defined(__clang__)
+constexpr const char* kPreludeFile = "prelude.pch";
+#else
+constexpr const char* kPreludeFile = "prelude.hpp.gch";  // GCC finds it beside prelude.hpp
+#endif
+
+// The unit's leading `#include` lines — what a precompiled prelude stands in for. It ends at
+// the first line that is not an include, a comment or blank.
+std::string include_block(const std::string& unit) {
+    std::string block;
+    const std::string_view text = unit;
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t end = text.find('\n', at);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string_view line = text.substr(at, end - at);
+        if (line.starts_with("#include")) {
+            block.append(line);
+            block += '\n';
+        } else if (!line.empty() && !line.starts_with("//")) {
+            break;
+        }
+        at = end + 1;
+    }
+    return block;
+}
+
+// One manifest line: a file, and what it looked like. Empty if the file cannot be read.
+std::string file_stamp(const fs::path& file) {
+    std::error_code ec;
+    const std::uintmax_t size = fs::file_size(file, ec);
+    if (ec) return {};
+    const fs::file_time_type time = fs::last_write_time(file, ec);
+    if (ec) return {};
+    return std::to_string(size) + " " + std::to_string(time.time_since_epoch().count()) + " " + file.string();
+}
+
+// Whether every file @p manifest lists still looks as it did when the prelude was built.
+bool manifest_current(const fs::path& manifest) {
+    std::ifstream in(manifest);
+    std::size_t files = 0;
+    for (std::string line; std::getline(in, line); ++files) {
+        const std::size_t size_end = line.find(' ');
+        const std::size_t time_end = size_end == std::string::npos ? size_end : line.find(' ', size_end + 1);
+        if (time_end == std::string::npos || file_stamp(line.substr(time_end + 1)) != line) return false;
+    }
+    return files != 0;  // a missing or empty manifest vouches for nothing
+}
+
+// The prerequisites in a Make dependency file (what `-MD -MF` writes): everything after the
+// rule's colon, split on whitespace, honouring `\<newline>` continuations and escaped spaces.
+std::vector<std::string> make_prerequisites(const std::string& text) {
+    std::vector<std::string> out;
+    std::string word;
+    const auto flush = [&] {
+        if (!word.empty()) out.push_back(word);
+        word.clear();
+    };
+    std::size_t i = text.find(':');
+    for (i = i == std::string::npos ? text.size() : i + 1; i < text.size(); ++i) {
+        const char c = text[i];
+        const char next = i + 1 < text.size() ? text[i + 1] : '\0';
+        if (c == '\\' && next == '\n') {
+            flush();
+            ++i;
+        } else if (c == '\\' && (next == ' ' || next == '#' || next == '\\')) {
+            word += next;
+            ++i;
+        } else if (c == '$' && next == '$') {
+            word += '$';
+            ++i;
+        } else if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            flush();
+        } else {
+            word += c;
+        }
+    }
+    flush();
+    return out;
+}
+
+// Build the prelude for @p block as entry @p entry of @p cache. @p common is the backend
+// command a check uses, without its input. False if the backend failed or ran out of time —
+// the caller then runs without a prelude, exactly as with no cache.
+bool build_prelude(const fs::path& cache, const fs::path& entry, const std::vector<std::string>& common,
+                   const std::string& block, int timeout_ms) {
+    std::error_code ec;
+    const fs::path tmp = cache / ("tmp-" + std::to_string(::getpid()) + "-" + entry.filename().string());
+    fs::remove_all(tmp, ec);
+    if (!fs::create_directories(tmp, ec)) return false;
+    const fs::path header = tmp / "prelude.hpp";
+    const fs::path deps = tmp / "deps.d";
+    std::vector<std::string> args = common;
+    args.emplace_back("-x");
+    args.emplace_back("c++-header");
+#if defined(__clang__)
+    // From stdin: clang records where a precompiled header's main file was and refuses the
+    // header once that file has moved — and this directory is about to be renamed.
+    args.emplace_back("-");
+    const std::string& input = block;
+#else
+    // GCC cannot precompile from stdin, and does not mind the file moving afterwards.
+    args.push_back(header.string());
+    const std::string input;
+#endif
+    args.emplace_back("-o");
+    args.push_back((tmp / kPreludeFile).string());
+    args.emplace_back("-MD");
+    args.emplace_back("-MF");
+    args.push_back(deps.string());
+
+    bool ok = write_file(header.string(), block);  // GCC includes it by name; harmless to clang
+    if (ok) {
+        const BackendRun run = run_supervised(args, input, timeout_ms);
+        ok = run.end == BackendEnd::Exited && run.exit_code == 0 && fs::exists(tmp / kPreludeFile, ec);
+    }
+    if (ok) {
+        std::string manifest;
+        for (const std::string& dep : make_prerequisites(read_binary(deps.string()))) {
+            const fs::path file = fs::absolute(dep, ec);
+            if (file == header) continue;  // the block itself is already in the entry's name
+            const std::string stamp = file_stamp(file);
+            ok = ok && !stamp.empty();
+            manifest += stamp + "\n";
+        }
+        ok = ok && !manifest.empty() && write_file((tmp / "manifest").string(), manifest);
+    }
+    if (ok) {
+        fs::remove(deps, ec);
+        fs::remove_all(entry, ec);   // an out-of-date entry of the same name
+        fs::rename(tmp, entry, ec);  // the entry appears whole, or not at all
+        ok = !ec;
+    }
+    if (!ok) fs::remove_all(tmp, ec);
+    return ok;
+}
+
+// Remove what dead runs left in @p cache, and all but the most recently used entries.
+void tidy_prelude_cache(const fs::path& cache) {
+    std::error_code ec;
+    std::vector<fs::path> abandoned;
+    std::vector<std::pair<fs::file_time_type, fs::path>> entries;
+    for (const fs::directory_entry& e : fs::directory_iterator(cache, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.starts_with("tmp-")) {
+            // `tmp-<pid>-<key>`: a build in progress — or the remains of one whose process died.
+            const long owner = std::strtol(name.c_str() + 4, nullptr, 10);
+            if (owner > 0 && ::kill(static_cast<pid_t>(owner), 0) != 0 && errno == ESRCH) abandoned.push_back(e.path());
+        } else if (name.size() == 32 && name.find_first_not_of("0123456789abcdef") == std::string::npos) {
+            entries.emplace_back(fs::last_write_time(e.path(), ec), e.path());
+        }
+    }
+    for (const fs::path& dir : abandoned) fs::remove_all(dir, ec);
+    if (entries.size() <= kMaxPreludes) return;
+    std::ranges::sort(entries);  // least recently used first
+    for (std::size_t i = 0; i + kMaxPreludes < entries.size(); ++i) fs::remove_all(entries[i].second, ec);
+}
+
+// The flags that make the backend start from a precompiled copy of @p unit's include block,
+// building or refreshing its cache entry first. Empty when there is nothing to precompile or
+// the prelude could not be built — the run then reads the headers itself. @p entry_out
+// receives the entry's path, by which the caller recognises a backend that could not use it.
+std::vector<std::string> prelude_flags(const std::string& cache_dir, const std::vector<std::string>& common,
+                                       const std::string& unit, int timeout_ms, std::string& entry_out) {
+    const std::string block = include_block(unit);
+    std::error_code ec;
+    const fs::path cache = fs::absolute(cache_dir, ec);
+    fs::create_directories(cache, ec);
+    if (block.empty() || !fs::is_directory(cache, ec)) return {};
+
+    // Everything that decides what the block means. The backend binary is identified by its
+    // size and time, so a compiler upgrade starts afresh; the working directory is there
+    // because a relative -I names a different directory from somewhere else.
+    std::string identity = file_stamp(common.front()) + "\n" + fs::current_path(ec).string();
+    for (const std::string& a : common) identity += '\n' + a;
+    const fs::path entry = cache / cheatah::hashlib::sha512(identity + "\n" + block).substr(0, 32);
+
+    const bool usable = fs::exists(entry / kPreludeFile, ec) && manifest_current(entry / "manifest");
+    if (!usable && !build_prelude(cache, entry, common, block, timeout_ms)) {
+        tidy_prelude_cache(cache);
+        return {};
+    }
+    fs::last_write_time(entry, fs::file_time_type::clock::now(), ec);  // it is now the most recently used
+    tidy_prelude_cache(cache);
+    entry_out = entry.string();
+#if defined(__clang__)
+    return {"-include-pch", (entry / kPreludeFile).string()};
+#else
+    return {"-include", (entry / "prelude.hpp").string()};
+#endif
 }
 
 #endif  // !_WIN32
@@ -1263,11 +1475,15 @@ BackendRun run_supervised(const std::vector<std::string>& args, const std::strin
 // whose declaration does not compile simply has no type; `--check` is what reports errors).
 // 1 = no answer is possible (the .purr does not parse, an import does not resolve).
 // 3 = the backend could not be run, or did not answer within @p timeout_seconds.
-int run_types(const std::string& input, const std::string& source, int timeout_seconds) {
+// @p prelude_cache, when not empty, is a directory in which the program's include block is
+// kept precompiled (see above); it changes how long a run takes and nothing else.
+int run_types(const std::string& input, const std::string& source, int timeout_seconds,
+              const std::string& prelude_cache) {
 #if defined(_WIN32)
     static_cast<void>(input);
     static_cast<void>(source);
     static_cast<void>(timeout_seconds);
+    static_cast<void>(prelude_cache);
     std::cerr << "purrc: --types is not supported on this platform\n";
     return 3;
 #else
@@ -1289,32 +1505,48 @@ int run_types(const std::string& input, const std::string& source, int timeout_s
 
     // The same backend and flags as a real build, so the types are the ones the build gets —
     // minus `-shared` (nothing is linked) and `-w` (the reports ARE warnings).
-    std::vector<std::string> args = {CHEATAH_CXX};
+    // `common` is the command without its input; the prelude is precompiled with exactly it.
+    std::vector<std::string> common = {CHEATAH_CXX};
     for (const std::string& f : split_flags(CHEATAH_CXXFLAGS))
-        if (f != "-shared" && f != "-w") args.push_back(f);
-    args.emplace_back("-fsyntax-only");
+        if (f != "-shared" && f != "-w") common.push_back(f);
     // Keep every report coming past the program's own errors, and keep the output small: one
     // line per report, no source excerpt, no instantiation trail.
 #if defined(__clang__)
-    args.emplace_back("-ferror-limit=0");
-    args.emplace_back("-fno-caret-diagnostics");
+    common.emplace_back("-ferror-limit=0");
+    common.emplace_back("-fno-caret-diagnostics");
 #else
-    args.emplace_back("-fmax-errors=0");
-    args.emplace_back("-fno-diagnostics-show-caret");
+    common.emplace_back("-fmax-errors=0");
+    common.emplace_back("-fno-diagnostics-show-caret");
 #endif
-    args.emplace_back("-ftemplate-backtrace-limit=1");
-    for (const std::string& m : mods) args.push_back(std::string("-I") + resolve_module(m).include_dir);
+    common.emplace_back("-ftemplate-backtrace-limit=1");
+    for (const std::string& m : mods) common.push_back(std::string("-I") + resolve_module(m).include_dir);
     for (const std::string& f : build_inputs().cxx_flags)
-        if (f != "-w") args.push_back(f);
+        if (f != "-w") common.push_back(f);
     // The unit arrives on stdin, so `#include "x"` would resolve against purrc's directory;
     // point it at the source's, where `--check` puts its unit.
-    args.emplace_back("-iquote");
-    args.push_back(dir_name(input));
-    args.emplace_back("-x");
-    args.emplace_back("c++");
-    args.emplace_back("-");
+    common.emplace_back("-iquote");
+    common.push_back(dir_name(input));
 
-    const BackendRun run = run_supervised(args, cg.source, timeout_seconds * 1000);
+    const int timeout_ms = timeout_seconds * 1000;
+    std::string prelude_entry;
+    std::vector<std::string> prelude;
+    if (!prelude_cache.empty()) prelude = prelude_flags(prelude_cache, common, cg.source, timeout_ms, prelude_entry);
+    const auto ask = [&](bool from_prelude) {
+        std::vector<std::string> args = common;
+        args.emplace_back("-fsyntax-only");
+        if (from_prelude) args.insert(args.end(), prelude.begin(), prelude.end());
+        args.emplace_back("-x");
+        args.emplace_back("c++");
+        args.emplace_back("-");
+        return run_supervised(args, cg.source, timeout_ms);
+    };
+    BackendRun run = ask(!prelude.empty());
+    // A backend that cannot use the entry says so and names it: another process replaced it
+    // mid-run, or this backend does not accept it. The types are what matters — ask again
+    // without it. Nothing else in the diagnostics can mention the cache: the unit never does.
+    if (!prelude.empty() && run.end == BackendEnd::Exited && run.diagnostics.find(prelude_entry) != std::string::npos) {
+        run = ask(false);
+    }
     if (run.end == BackendEnd::TimedOut) {
         std::cerr << "purrc: the C++ backend did not answer within " << timeout_seconds << " s; stopped it\n";
         return 3;
@@ -1369,6 +1601,8 @@ void print_usage(std::ostream& os) {
           "         [--stdin]                  read the source text from standard input; the path\n"
           "                                    still names it, so imports resolve beside it\n"
           "         [--timeout <seconds>]      stop the C++ backend after this long (default 30)\n"
+          "         [--prelude-cache <dir>]    keep the program's #include block precompiled in\n"
+          "                                    <dir>, so later runs skip re-reading the headers\n"
           "       purrc --keygen <prefix>      generate an Ed25519 keypair\n"
           "       purrc --version | --help\n"
           "\n"
@@ -1403,6 +1637,7 @@ int main(int argc, char** argv) {
     bool from_stdin = false;       // --stdin: (with --types) the source text is on standard input
     int types_timeout = 30;        // --timeout <seconds>: (with --types) the backend's time limit
     bool bad_timeout = false;      // --timeout was given something that is not a positive number
+    std::string prelude_cache;     // --prelude-cache <dir>: (with --types) precompiled include blocks
     bool want_validate_cpp = false;// --validate-cpp: validate the generated C++ before compiling
     bool no_remove_vars = false;   // --no-remove-variables: keep unused locals (opt out of DCE)
     bool no_crypto_selftest = false;  // --no-crypto-selftest: skip the runtime hardware-crypto
@@ -1464,6 +1699,8 @@ int main(int argc, char** argv) {
                           value.find_first_not_of("0123456789") != std::string::npos;
             if (!bad_timeout) types_timeout = std::stoi(value);
             bad_timeout = bad_timeout || types_timeout < 1 || types_timeout > 3600;
+        } else if (a == "--prelude-cache" && i + 1 < argc) {
+            prelude_cache = argv[++i];
         } else if (a == "--validate-cpp") {
             want_validate_cpp = true;
         } else if (a == "--import-root" && i + 1 < argc) {
@@ -1506,6 +1743,10 @@ int main(int argc, char** argv) {
         std::cerr << "purrc: --stdin only applies to --types\n";
         return 2;
     }
+    if (!prelude_cache.empty() && !want_types) {
+        std::cerr << "purrc: --prelude-cache only applies to --types\n";
+        return 2;
+    }
 
     // `--types --stdin` is how an editor sends an unsaved buffer: the text arrives on stdin and
     // the path only names the document (so its imports resolve beside it); it need not exist.
@@ -1546,7 +1787,7 @@ int main(int argc, char** argv) {
     if (want_check) return run_check(input, source, /*remove_unused=*/!no_remove_vars);
 
     // The editor's type provider: every variable's C++ type, as JSON. Nothing is produced.
-    if (want_types) return run_types(input, source, types_timeout);
+    if (want_types) return run_types(input, source, types_timeout, prelude_cache);
 
     // Library mode emits an importable cheatah module (signed header [+ opaque archive]),
     // not a runnable program — it computes its own default output, so dispatch before the

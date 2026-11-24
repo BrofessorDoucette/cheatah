@@ -8,6 +8,10 @@
   inferred in the extension. A variable in a generic function lists one type per distinct
   call, and a function nothing calls is typed from its annotations. New setting
   `cheatah.types.enable` (default on).
+- **Types arrive faster.** The extension gives `purrc` a directory in its own storage to keep
+  the program's headers precompiled (`--prelude-cache`), so a types run no longer re-reads
+  them: about 0.1–0.2 s instead of 0.4–0.7 s once the first run has built the entry. VS Code
+  removes the directory when the extension is uninstalled.
 - **Every process the extension starts is supervised.** A run is its own process group and is
   stopped as a group, so the compiler under `purrc` goes with it; there is at most one check
   and one types run at a time; a newer edit, a 10 s limit, closing the file or quitting stops

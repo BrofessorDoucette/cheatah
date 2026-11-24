@@ -557,6 +557,7 @@ async function typesTests() {
     expect(roots.includes(FIXTURES), `the workspace folder is not an import root: ${roots.join(", ")}`);
     expect(roots.every((r) => fs.existsSync(r)), "an import root does not exist");
     expect(!roots.some((r) => r.endsWith(path.join("vscode", "headers"))), "the bundled headers are not an import root");
+    expect(!t.args.includes("--prelude-cache"), "a cache was passed although the editor gave the extension no storage");
   });
 
   await asyncCheck("check run: a private copy, removed when the run ends", () => {
@@ -803,9 +804,36 @@ async function typesTests() {
   });
 }
 
+// The extension's storage directory is where purrc keeps the program's headers precompiled.
+async function preludeCacheTests() {
+  console.log("== the prelude cache (the extension's own storage) ==");
+  const storage = path.join(SCRATCH, "global storage");   // a space, as real paths have
+  const doc = makeDoc(SAMPLE_PURR, SAMPLE_PATH);
+  const log = fakeEnv("answer", { FAKE_PURRC_JSON: SAMPLE_JSON });
+  show(doc);
+  ext.activate({ extensionPath: EXT, subscriptions: [], globalStorageUri: { fsPath: storage } });
+
+  await asyncCheck("the types run is given a cache directory inside the extension's storage", async () => {
+    expect(await waitFor(() => hintsFor(doc).length === 10, 20000), "no types arrived");
+    const t = eventsOf(log, "start").find((e) => e.kind === "types");
+    const at = t.args.indexOf("--prelude-cache");
+    expect(at > 0, `no --prelude-cache in: ${t.args.join(" ")}`);
+    expect(t.args[at + 1] === path.join(storage, "prelude"), `cache directory is ${t.args[at + 1]}`);
+    expect(fs.statSync(t.args[at + 1]).isDirectory(), "the cache directory was not created");
+    const c = eventsOf(log, "start").find((e) => e.kind === "check");
+    expect(!c.args.includes("--prelude-cache"), "the check run must not change");
+  });
+
+  await ext.deactivate();
+  await asyncCheck("deactivation leaves the cache for the next session", () => {
+    expect(fs.existsSync(path.join(storage, "prelude")), "the cache directory was removed");
+  });
+}
+
 (async () => {
   await supervisionTests();
   await typesTests();
+  await preludeCacheTests();
   fs.rmSync(SCRATCH, { recursive: true, force: true });
   if (failures) {
     console.log(`RESULT: FAIL (${failures} case(s))`);

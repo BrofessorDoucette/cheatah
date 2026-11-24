@@ -48,6 +48,7 @@ purrc takes exactly one `.purr` input (the first non-flag argument). All flags:
 | `--types` | **Report every variable's C++ type** as JSON on stdout, as the C++ backend deduced it (for editors). Produces no module and writes no file. See [Types for editors](#purrc-types). |
 | `--stdin` | *(with `--types`)* Read the source text from standard input. The input path still names the document, so its imports resolve beside it; the file need not exist. This is how an editor sends an unsaved buffer. |
 | `--timeout <seconds>` | *(with `--types`)* Stop the C++ backend if it has not answered after this long (1–3600, default 30); purrc then exits 3. |
+| `--prelude-cache <dir>` | *(with `--types`)* Keep the program's `#include` block precompiled in `<dir>`, so later runs do not re-read the headers. It changes how long a run takes and nothing else. See [Types for editors](#purrc-types). |
 | `--keygen <prefix>` | Standalone: generate an Ed25519 keypair (`<prefix>.key` / `<prefix>.pub`) and exit — builds nothing. |
 | `--version`, `-v` | Print the purrc version and exit. |
 | `--help`, `-h` | Print usage and exit. |
@@ -164,6 +165,21 @@ reference. GCC spells out some defaulted template arguments that clang omits.
 what reports errors; here a broken declaration simply has no type). `1`: no answer is possible
 (the `.purr` does not parse, or an import does not resolve); stdout is empty. `3`: the backend
 could not be run or hit `--timeout`.
+
+**The prelude cache.** Most of a types run is the backend re-reading the same headers: the
+stdlib prelude and the modules the program imports. With `--prelude-cache <dir>`, purrc
+precompiles that `#include` block once and every later run starts from it — a run takes a
+third to a fifth of the time, and prints exactly the same document.
+
+- An entry is named by a hash of the backend binary, every flag, the working directory and the
+  include block, so nothing that changes what the headers mean can reuse an old one.
+- Each entry records the size and modification time of every file the backend read to build
+  it, and purrc checks them all before each use. An edited header rebuilds the entry. (GCC
+  would otherwise use the old one silently and report the old types.)
+- An entry is built under a temporary name and renamed into place, so a run never sees half
+  of one; an interrupted build leaves only its temporary directory, which the next run removes.
+- The four most recently used entries are kept. One is 10–20 MB with clang and 60–130 MB with
+  GCC.
 
 **The backend process.** An editor runs this on every pause in typing, so purrc supervises the
 compiler it starts. The compiler leads its own process group and is killed as a group at the
