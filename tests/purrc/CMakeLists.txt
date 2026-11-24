@@ -3,6 +3,7 @@
 add_executable(cheatah_purrc_tests
     compile_run_test.cpp
     cli_test.cpp                # --help / -h / --version usage for purrc + cheatah
+    types_cli_test.cpp          # purrc --types: the JSON an editor receives + compiler supervision
     biome_cli_test.cpp          # biome (suite BiomeCli): Biome Standard behavior end-to-end
     lang_features_test.cpp
     sized_int_cr_test.cpp      # opt-in sized integer storage types (i8..u64) — memory footprint
@@ -88,7 +89,9 @@ target_compile_definitions(cheatah_purrc_tests PRIVATE
     NODE_EXECUTABLE="node"
     # biome_cli_test: the package-manager program + the committed canonical standards.
     BIOME_PURR_PATH="${CMAKE_SOURCE_DIR}/pkg-manager/biome.purr"
-    BIOME_STANDARDS_DIR="${CMAKE_SOURCE_DIR}/standards")
+    BIOME_STANDARDS_DIR="${CMAKE_SOURCE_DIR}/standards"
+    # types_cli_test: the program + golden shared with the editor's tests.
+    TYPES_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/editors/vscode/test/fixtures/types")
 
 # The test shells out to these at run time, and purrc links the stdlib libs into
 # the module it builds — so all must exist before the test runs.

@@ -22,6 +22,7 @@ add_library(cheatah_compiler STATIC
     lexer.cpp
     parser.cpp
     codegen.cpp
+    variables.cpp
 )
 add_library(cheatah::compiler ALIAS cheatah_compiler)
 

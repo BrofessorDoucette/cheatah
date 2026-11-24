@@ -9,6 +9,7 @@ add_executable(cheatah_tests
     lexer_test.cpp
     parser_test.cpp
     codegen_test.cpp
+    variables_test.cpp
     io_test.cpp
     os_test.cpp
     string_test.cpp

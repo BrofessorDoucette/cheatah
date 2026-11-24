@@ -10,7 +10,10 @@
 // libraries the program imported, so it is self-contained when the runtime loads it.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -26,10 +29,16 @@
 #if defined(_WIN32)
 #include <process.h>  // _spawnvp / _P_WAIT
 #else
+#include <chrono>      // the --types backend deadline
+#include <csignal>     // --types ends its backend when purrc itself is told to stop
 #include <fcntl.h>     // open with 0600 (restrict the secret key file)
+#include <poll.h>      // feed the --types backend and read it back without blocking on either
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>  // PR_SET_PDEATHSIG: the --types backend dies with purrc
+#endif
 #endif
 
 #include "build_fingerprint.hpp"
@@ -37,6 +46,7 @@
 #include "ed25519.hpp"
 #include "hashlib.hpp"
 #include "parser.hpp"
+#include "variables.hpp"
 #include "version.hpp"
 
 #ifndef CHEATAH_ROOT
@@ -1082,6 +1092,243 @@ int run_check(const std::string& input, const std::string& source, bool remove_u
     return rc == 0 ? 0 : 1;
 }
 
+// ---- `--types`: ask the C++ backend what type every variable has ---------------------------
+//
+// purrc infers no types (a `let` is C++ `auto`), so it asks the one program that knows: the
+// backend runs over a translation unit carrying one probe per variable (codegen_types), names
+// each probe's type in a diagnostic, and absorb_reports reads those back. Nothing is compiled
+// to code, nothing runs, and nothing touches the disk — the unit goes to the backend through a
+// pipe. Because an editor runs this on every pause in typing, the backend is SUPERVISED: it can
+// never outlive the request that started it (see run_supervised).
+
+#if !defined(_WIN32)
+
+// The process group of the backend purrc is waiting on, for the handler below (0 = none).
+volatile std::sig_atomic_t g_backend_group = 0;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables): a signal handler can only reach a global
+
+// SIGTERM / SIGINT / SIGHUP while a backend runs: end the backend's whole group, then end
+// purrc the way the signal meant to. Only async-signal-safe calls (kill, _exit).
+extern "C" void end_backend_and_exit(int sig) {
+    const pid_t group = g_backend_group;
+    if (group > 0) static_cast<void>(::kill(-group, SIGKILL));
+    ::_exit(128 + sig);
+}
+
+enum class BackendEnd : std::uint8_t { Exited, TimedOut, NotRun };
+
+struct BackendRun {
+    BackendEnd end = BackendEnd::NotRun;
+    std::string diagnostics;  // everything the backend wrote to stderr
+};
+
+// Mark @p fd close-on-exec and non-blocking: the backend must not inherit purrc's end of a
+// pipe (it would never see end-of-input on its own stdin), and purrc must never block on one.
+void keep_private(int fd) {
+    static_cast<void>(::fcntl(fd, F_SETFD, FD_CLOEXEC));
+    static_cast<void>(::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK));
+}
+
+// Run @p args with @p input on its stdin, capture its stderr, and give it @p timeout_ms.
+//
+// The backend can never be left behind:
+//   - it leads its own process group, and every way of stopping it signals that GROUP — a
+//     compiler driver forks the real compiler, and killing only the driver would orphan it;
+//   - if the deadline passes, purrc kills the group;
+//   - if purrc is told to stop (SIGTERM/SIGINT/SIGHUP), its handler kills the group first;
+//   - if purrc is killed outright, Linux ends the backend for it (PR_SET_PDEATHSIG).
+BackendRun run_supervised(const std::vector<std::string>& args, const std::string& input, int timeout_ms) {
+    BackendRun result;
+    std::array<int, 2> to_backend{};    // purrc writes the translation unit
+    std::array<int, 2> from_backend{};  // purrc reads the diagnostics
+    if (::pipe(to_backend.data()) != 0) return result;
+    if (::pipe(from_backend.data()) != 0) {
+        static_cast<void>(::close(to_backend[0]));
+        static_cast<void>(::close(to_backend[1]));
+        return result;
+    }
+
+    struct sigaction stop{};
+    stop.sa_handler = end_backend_and_exit;
+    static_cast<void>(::sigemptyset(&stop.sa_mask));
+    for (const int sig : {SIGTERM, SIGINT, SIGHUP}) static_cast<void>(::sigaction(sig, &stop, nullptr));
+    // A backend that exits early closes its stdin; writing the rest must fail, not kill purrc.
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;  // NOLINT(cppcoreguidelines-pro-type-cstyle-cast): SIG_IGN is the platform's macro
+    static_cast<void>(::sigemptyset(&ignore.sa_mask));
+    static_cast<void>(::sigaction(SIGPIPE, &ignore, nullptr));
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));  // NOLINT(cppcoreguidelines-pro-type-const-cast): execvp takes char* const[] and never writes through it
+    argv.push_back(nullptr);
+
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        for (const int fd : {to_backend[0], to_backend[1], from_backend[0], from_backend[1]}) static_cast<void>(::close(fd));
+        return result;
+    }
+    if (pid == 0) {
+        static_cast<void>(::setpgid(0, 0));  // its own group: one signal reaches it and its children
+#if defined(__linux__)
+        static_cast<void>(::prctl(PR_SET_PDEATHSIG, SIGKILL));
+        if (::getppid() != parent) ::_exit(127);  // purrc died before the request took effect
+#else
+        static_cast<void>(parent);
+#endif
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;  // NOLINT(cppcoreguidelines-pro-type-cstyle-cast): SIG_DFL is the platform's macro
+        static_cast<void>(::sigemptyset(&dfl.sa_mask));
+        static_cast<void>(::sigaction(SIGPIPE, &dfl, nullptr));  // an ignored signal stays ignored across exec
+        const int null = ::open("/dev/null", O_WRONLY);  // NOLINT(cppcoreguidelines-pro-type-vararg): POSIX open
+        if (::dup2(to_backend[0], STDIN_FILENO) < 0 || ::dup2(null, STDOUT_FILENO) < 0 ||
+            ::dup2(from_backend[1], STDERR_FILENO) < 0) {
+            ::_exit(127);
+        }
+        for (const int fd : {to_backend[0], to_backend[1], from_backend[0], from_backend[1], null}) static_cast<void>(::close(fd));
+        // The reports are matched as text: pin the messages to English with ASCII quotes.
+        static_cast<void>(::setenv("LC_ALL", "C", 1));  // NOLINT(concurrency-mt-unsafe): the forked child is single-threaded
+        ::execvp(argv[0], argv.data());
+        ::_exit(127);
+    }
+
+    static_cast<void>(::setpgid(pid, pid));  // also from this side, so the group exists before any signal
+    g_backend_group = pid;
+    static_cast<void>(::close(to_backend[0]));
+    static_cast<void>(::close(from_backend[1]));
+    keep_private(to_backend[1]);
+    keep_private(from_backend[0]);
+
+    constexpr std::size_t kMaxDiagnostics = 64U << 20U;  // a runaway backend cannot exhaust memory
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::size_t written = 0;
+    int in_fd = to_backend[1];  // -1 once the whole unit is written and the pipe closed
+    bool reading = true;
+    bool timed_out = false;
+    std::array<char, 65536> chunk{};
+    while (reading) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            timed_out = true;
+            break;
+        }
+        std::array<pollfd, 2> fds{{{from_backend[0], POLLIN, 0}, {in_fd, POLLOUT, 0}}};
+        if (::poll(fds.data(), in_fd >= 0 ? 2 : 1, static_cast<int>(left)) < 0 && errno != EINTR) break;
+        if (in_fd >= 0 && (fds[1].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+            const ssize_t n = ::write(in_fd, input.data() + written, input.size() - written);
+            if (n > 0) written += static_cast<std::size_t>(n);
+            // Done, or the backend stopped reading: either way it now sees end-of-input.
+            if (written == input.size() || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                static_cast<void>(::close(in_fd));
+                in_fd = -1;
+            }
+        }
+        if ((fds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            const ssize_t n = ::read(from_backend[0], chunk.data(), chunk.size());
+            if (n > 0 && result.diagnostics.size() < kMaxDiagnostics) {
+                result.diagnostics.append(chunk.data(), static_cast<std::size_t>(n));
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                reading = false;  // the backend closed stderr: it is finishing
+            }
+        }
+    }
+    if (in_fd >= 0) static_cast<void>(::close(in_fd));
+    static_cast<void>(::close(from_backend[0]));
+
+    // Reap it — within the same deadline, in case it closed stderr yet lingers.
+    int status = 0;
+    pid_t reaped = 0;
+    while (!timed_out && (reaped = ::waitpid(pid, &status, WNOHANG)) == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+        } else {
+            static_cast<void>(::poll(nullptr, 0, 5));
+        }
+    }
+    if (timed_out) {
+        static_cast<void>(::kill(-pid, SIGKILL));
+        static_cast<void>(::waitpid(pid, &status, 0));
+        result.end = BackendEnd::TimedOut;
+    } else if (reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) != 127) {
+        result.end = BackendEnd::Exited;  // 127 is "could not exec" (above, and the shell's convention)
+    }
+    g_backend_group = 0;
+    return result;
+}
+
+#endif  // !_WIN32
+
+// `--types`: print, as JSON on stdout, the C++ type of every variable @p source declares.
+// Returns 0 whenever the backend answered — even if the program has C++ errors (a variable
+// whose declaration does not compile simply has no type; `--check` is what reports errors).
+// 1 = no answer is possible (the .purr does not parse, an import does not resolve).
+// 3 = the backend could not be run, or did not answer within @p timeout_seconds.
+int run_types(const std::string& input, const std::string& source, int timeout_seconds) {
+#if defined(_WIN32)
+    static_cast<void>(input);
+    static_cast<void>(source);
+    static_cast<void>(timeout_seconds);
+    std::cerr << "purrc: --types is not supported on this platform\n";
+    return 3;
+#else
+    const ParseResult pr = parse_source(source);
+    if (!pr.ok()) {
+        for (const Diagnostic& d : pr.diagnostics)
+            std::cerr << input << ":" << d.pos.line << ":" << d.pos.column << ": error: "
+                      << d.message << "\n";
+        return 1;
+    }
+    VariableTable table = collect_variables(pr.program);
+    const CodegenResult cg = codegen_types(pr.program, table);
+    if (!cg.ok()) {
+        for (const std::string& d : cg.diagnostics) std::cerr << "purrc: " << d << "\n";
+        return 1;
+    }
+    const std::vector<std::string> mods = all_modules(cg.modules);
+    if (!all_modules_resolved(mods, input)) return 1;
+
+    // The same backend and flags as a real build, so the types are the ones the build gets —
+    // minus `-shared` (nothing is linked) and `-w` (the reports ARE warnings).
+    std::vector<std::string> args = {CHEATAH_CXX};
+    for (const std::string& f : split_flags(CHEATAH_CXXFLAGS))
+        if (f != "-shared" && f != "-w") args.push_back(f);
+    args.emplace_back("-fsyntax-only");
+    // Keep every report coming past the program's own errors, and keep the output small: one
+    // line per report, no source excerpt, no instantiation trail.
+#if defined(__clang__)
+    args.emplace_back("-ferror-limit=0");
+    args.emplace_back("-fno-caret-diagnostics");
+#else
+    args.emplace_back("-fmax-errors=0");
+    args.emplace_back("-fno-diagnostics-show-caret");
+#endif
+    args.emplace_back("-ftemplate-backtrace-limit=1");
+    for (const std::string& m : mods) args.push_back(std::string("-I") + resolve_module(m).include_dir);
+    for (const std::string& f : build_inputs().cxx_flags)
+        if (f != "-w") args.push_back(f);
+    // The unit arrives on stdin, so `#include "x"` would resolve against purrc's directory;
+    // point it at the source's, where `--check` puts its unit.
+    args.emplace_back("-iquote");
+    args.push_back(dir_name(input));
+    args.emplace_back("-x");
+    args.emplace_back("c++");
+    args.emplace_back("-");
+
+    const BackendRun run = run_supervised(args, cg.source, timeout_seconds * 1000);
+    if (run.end == BackendEnd::TimedOut) {
+        std::cerr << "purrc: the C++ backend did not answer within " << timeout_seconds << " s; stopped it\n";
+        return 3;
+    }
+    if (run.end == BackendEnd::NotRun) {
+        std::cerr << "purrc: could not run the C++ backend '" << CHEATAH_CXX << "'\n";
+        return 3;
+    }
+    absorb_reports(table, run.diagnostics);
+    std::cout << to_json(table);
+    return 0;
+#endif
+}
+
 void print_usage(std::ostream& os) {
     os << "usage: purrc <input.purr> [-o <output>]\n"
           "         [--checksum]               write <output>.sha512 (corruption check)\n"
@@ -1117,6 +1364,11 @@ void print_usage(std::ostream& os) {
           "                                    inlines the C++ source into the header)\n"
           "       purrc --check <input.purr>   syntax/type-check only; report errors against\n"
           "                                    the .purr source (used by the editor) — no output\n"
+          "       purrc --types <input.purr>   print each variable's C++ type as JSON, as the C++\n"
+          "                                    backend deduced it (used by the editor) — no files\n"
+          "         [--stdin]                  read the source text from standard input; the path\n"
+          "                                    still names it, so imports resolve beside it\n"
+          "         [--timeout <seconds>]      stop the C++ backend after this long (default 30)\n"
           "       purrc --keygen <prefix>      generate an Ed25519 keypair\n"
           "       purrc --version | --help\n"
           "\n"
@@ -1147,6 +1399,10 @@ int main(int argc, char** argv) {
     std::string base_source;       // --base-source <f>: fold a hand-written C++ source into the module
     bool no_adjacent = false;      // --no-adjacent: do not auto-detect same-stem sibling .hpp/.cpp
     bool want_check = false;       // --check: syntax-only, #line-mapped diagnostics (editor)
+    bool want_types = false;       // --types: each variable's C++ type, as JSON on stdout (editor)
+    bool from_stdin = false;       // --stdin: (with --types) the source text is on standard input
+    int types_timeout = 30;        // --timeout <seconds>: (with --types) the backend's time limit
+    bool bad_timeout = false;      // --timeout was given something that is not a positive number
     bool want_validate_cpp = false;// --validate-cpp: validate the generated C++ before compiling
     bool no_remove_vars = false;   // --no-remove-variables: keep unused locals (opt out of DCE)
     bool no_crypto_selftest = false;  // --no-crypto-selftest: skip the runtime hardware-crypto
@@ -1197,6 +1453,17 @@ int main(int argc, char** argv) {
             no_adjacent = true;
         } else if (a == "--check") {
             want_check = true;
+        } else if (a == "--types") {
+            want_types = true;
+        } else if (a == "--stdin") {
+            from_stdin = true;
+        } else if (a == "--timeout" && i + 1 < argc) {
+            // Whole seconds, 1 s to 1 h: an editor's bound on one request, not a build setting.
+            const std::string value = argv[++i];
+            bad_timeout = value.empty() || value.size() > 4 ||
+                          value.find_first_not_of("0123456789") != std::string::npos;
+            if (!bad_timeout) types_timeout = std::stoi(value);
+            bad_timeout = bad_timeout || types_timeout < 1 || types_timeout > 3600;
         } else if (a == "--validate-cpp") {
             want_validate_cpp = true;
         } else if (a == "--import-root" && i + 1 < argc) {
@@ -1231,14 +1498,28 @@ int main(int argc, char** argv) {
         print_usage(std::cerr);
         return 2;
     }
-
-    std::ifstream in(input);
-    if (!in) {
-        std::cerr << "purrc: cannot open '" << input << "'\n";
-        return 1;
+    if (bad_timeout) {
+        std::cerr << "purrc: --timeout takes whole seconds, from 1 to 3600\n";
+        return 2;
     }
+    if (from_stdin && !want_types) {
+        std::cerr << "purrc: --stdin only applies to --types\n";
+        return 2;
+    }
+
+    // `--types --stdin` is how an editor sends an unsaved buffer: the text arrives on stdin and
+    // the path only names the document (so its imports resolve beside it); it need not exist.
     std::stringstream buf;
-    buf << in.rdbuf();
+    if (from_stdin) {
+        buf << std::cin.rdbuf();
+    } else {
+        std::ifstream in(input);
+        if (!in) {
+            std::cerr << "purrc: cannot open '" << input << "'\n";
+            return 1;
+        }
+        buf << in.rdbuf();
+    }
     const std::string source = buf.str();
 
     // Resolve `import`s relative to the file being compiled FIRST (Python-style: a module
@@ -1263,6 +1544,9 @@ int main(int argc, char** argv) {
 
     // Syntax-only check (the editor's error provider): no module is produced.
     if (want_check) return run_check(input, source, /*remove_unused=*/!no_remove_vars);
+
+    // The editor's type provider: every variable's C++ type, as JSON. Nothing is produced.
+    if (want_types) return run_types(input, source, types_timeout);
 
     // Library mode emits an importable cheatah module (signed header [+ opaque archive]),
     // not a runnable program — it computes its own default output, so dispatch before the

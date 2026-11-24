@@ -42,6 +42,21 @@ CodegenResult codegen(const Program& program, const std::string& source_file = "
                       bool remove_unused = true, const std::string& base_hoist = "",
                       const std::string& base_body = "");
 
+// Types mode (`purrc --types`): the program-mode translation unit plus one compile-only probe
+// after every variable @p table lists (see variables.hpp). A probe makes the C++ backend NAME
+// the type it deduced, in a diagnostic absorb_reports() reads back — purrc itself never guesses
+// a type. Three things differ from codegen():
+//   - every `let` is kept (no dead-variable removal): a variable must exist to be asked about;
+//   - a function or method whose parameters are ALL annotated is also instantiated from those
+//     annotations, so its variables have types even when nothing in the file calls it. Its
+//     probes carry a flag, so a type that came from a real call is never mixed with one that
+//     came from an annotation;
+//   - no `#line`: this unit's diagnostics are read by purrc, not shown to anyone.
+// The unit is meant for `-fsyntax-only` and is never kept. @p table receives the probe
+// template's final name, which changes only if the program defines that name itself.
+struct VariableTable;
+CodegenResult codegen_types(const Program& program, VariableTable& table);
+
 // Library mode — emit a `.purr` as an IMPORTABLE cheatah library module living in
 // `namespace cheatah::<module_name>` (no purr_main). The result is a HEADER plus, in
 // opaque builds, an impl TU compiled into the module's signed static archive:

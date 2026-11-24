@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "token.hpp"  // SourcePos — where a declared name is written (editor tooling)
+
 // cheatah AST — the parser's output and the codegen's input. Each node carries
 // a `kind` tag so the codegen dispatches with a switch + static_cast (no RTTI /
 // dynamic_cast). Memory is owned through unique_ptr throughout (no raw owning
@@ -185,6 +187,7 @@ struct ExprStmt : Stmt {
 
 struct Let : Stmt {  // [constexpr] let <name> [: <type>] = <value>
     std::string name;
+    SourcePos name_pos;        // where `name` is written — `purrc --types` reports a variable here
     bool has_type = false;     // an explicit `: <type>` annotation was given
     TypeRef type;              // valid iff has_type — declares the C++ type (e.g. empty list[int])
     ExprPtr value;
@@ -202,10 +205,15 @@ struct Assign : Stmt {  // <target> <op> <value>  (target is an lvalue: ident/me
     Assign() : Stmt(StmtKind::Assign) {}
 };
 
+// Every block owner below records the 1-based line of its closing `}` (`*_end`, 0 = none).
+// A name declared in a block is visible up to that line, which is how `purrc --types` tells
+// an editor where a variable's scope stops. Codegen does not read these.
 struct If : Stmt {
     ExprPtr cond;
     Block then_body;
     Block else_body;       // empty if no else
+    unsigned then_end = 0;
+    unsigned else_end = 0; // 0 for an `elif` chain too: its else_body is the nested If, not a block
     bool is_constexpr = false;  // `if constexpr (cond) {…}` — lowered to C++ `if constexpr`,
                                 // a COMPILE-TIME branch (the dead arm is discarded, not just
                                 // unexecuted). Propagated down the elif/else-if chain.
@@ -215,13 +223,16 @@ struct If : Stmt {
 struct While : Stmt {
     ExprPtr cond;
     Block body;
+    unsigned body_end = 0;
     While() : Stmt(StmtKind::While) {}
 };
 
 struct For : Stmt {  // for <var> in <iterable> { … }
     std::string var;
+    SourcePos var_pos;   // where `var` is written
     ExprPtr iterable;
     Block body;
+    unsigned body_end = 0;
     For() : Stmt(StmtKind::For) {}
 };
 
@@ -239,7 +250,9 @@ struct Return : Stmt {
 struct With : Stmt {
     ExprPtr resource;
     std::string bind;   // empty if no `as`
+    SourcePos bind_pos; // where `bind` is written (meaningful only when `bind` is non-empty)
     Block body;
+    unsigned body_end = 0;
     With() : Stmt(StmtKind::With) {}
 };
 
@@ -247,8 +260,10 @@ struct With : Stmt {
 // carrying .kind / .message); `kind` selects which errors this clause handles — absent means all of them.
 struct Handler {
     std::string var;
+    SourcePos var_pos;  // where `var` is written (meaningful only when `var` is non-empty)
     ExprPtr kind;   // null = catch-all
     Block body;
+    unsigned body_end = 0;
 };
 
 // try { … } except … { … } [except …] [finally { … }]
@@ -258,6 +273,8 @@ struct Try : Stmt {
     std::vector<Handler> handlers;
     Block finally_body;
     bool has_finally = false;
+    unsigned body_end = 0;
+    unsigned finally_end = 0;
     Try() : Stmt(StmtKind::Try) {}
 };
 
@@ -281,6 +298,7 @@ struct MatchCase {
     ExprPtr pattern;   // null when `wildcard` (the `_` default)
     bool wildcard = false;
     Block body;
+    unsigned body_end = 0;
 };
 struct Match : Stmt {
     ExprPtr subject;
@@ -302,12 +320,14 @@ struct StructDef : Stmt {  // struct Name [: Iface, …] { field: type … [fn m
 struct FnDef : Stmt {  // fn <name>(<params>) { … }  (untyped params -> auto)
     std::string name;
     std::vector<std::string> params;
+    std::vector<SourcePos> param_pos;      // parallel to params: where each name is written
     std::vector<std::string> param_types;  // parallel to params; "" = untyped (auto). An
                                            // interface name here constrains that param.
     std::vector<ExprPtr> param_defaults;   // parallel to params; null = required. Defaults must
                                            // be TRAILING; they lower to forwarding overloads.
     std::string return_type;               // optional `-> Type` hint; "" = untyped (auto return).
     Block body;
+    unsigned body_end = 0;                 // line of the body's closing `}` (see If)
     bool is_constexpr = false;             // `constexpr fn …` — emitted as a C++ `constexpr`
                                            // function, so calls with constant args are
                                            // themselves compile-time constants (the C++
@@ -353,6 +373,7 @@ struct RawCpp : Stmt {
 
 struct Program {
     std::vector<StmtPtr> body;
+    unsigned last_line = 0;  // 1-based line of the end of input: a top-level name is visible up to here.
     std::string module_doc;  // the file's leading `#` comment block (above the first
                              // statement, not attached to a declaration) — becomes the
                              // generated library header's `@file` Javadoc.

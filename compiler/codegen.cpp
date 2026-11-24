@@ -14,6 +14,8 @@
 #include <string>
 #include <string_view>
 
+#include "variables.hpp"
+
 namespace cheatah {
 
 namespace {
@@ -329,6 +331,13 @@ public:
     // returned is dropped — keeping its initializer only if that may have side effects.
     void set_remove_unused(bool on) { remove_unused_ = on; }
 
+    // Types mode (see codegen_types): probe every variable @p table lists. Dead-variable
+    // removal is switched off with it — a `let` that was removed has no type to report.
+    void set_type_probes(VariableTable& table) {
+        probes_ = &table;
+        remove_unused_ = false;
+    }
+
     // Pass 1, shared by program + library modes: collect imports (modules to link),
     // type names (structs/interfaces/enums for construction + param constraints), and
     // decide which module namespaces get a short alias. Returns whether `builtins`
@@ -522,6 +531,10 @@ public:
 
         std::ostringstream os;
         emit_preamble(os, /*pragma_once=*/false);
+        if (probes_ != nullptr) {
+            prepare_probes(prog);
+            emit_probe_preamble(os);
+        }
 
         // A folded sibling C++ base: its #include/#pragma lines at file scope after the preamble.
         if (!base_hoist.empty()) os << base_hoist << "\n";
@@ -578,6 +591,9 @@ public:
             gen_stmt(os, s, "    ");
         }
         os << "}\n";
+        // Types mode: the annotation-driven instantiations go last, where every program type
+        // and function they name has been declared.
+        for (const std::string& instantiation : assumed_instantiations_) os << instantiation << "\n";
         os << "\n}  // namespace cheatah_program\n\n";
 
         // The runtime resolves this C symbol and calls it; it just enters the program.
@@ -1017,6 +1033,7 @@ private:
         // Methods become member functions. A leading `self` param is implicit (it
         // is `*this`); the struct stays a C++ aggregate (member functions are
         // allowed), so `Name{...}` construction is unaffected.
+        method_owner_ = sd.name;
         for (const StmtPtr& m : sd.methods) {
             emit_doc(os, m->doc, "    ");
             gen_method(os, static_cast<const FnDef&>(*m));
@@ -1159,7 +1176,10 @@ private:
 
     void gen_method(std::ostringstream& os, const FnDef& fd) {
         const bool has_self = !fd.params.empty() && fd.params[0] == "self";
-        os << "    auto " << cpp_ident(fd.name) << "(";
+        const bool assume = probes_ != nullptr && can_assume(fd, has_self);  // types mode only
+        os << "    ";
+        if (assume) os << "template <bool " << assumed_param_ << " = false> ";
+        os << "auto " << cpp_ident(fd.name) << "(";
         bool first = true;
         for (std::size_t i = (has_self ? 1 : 0); i < fd.params.size(); ++i) {
             os << (first ? "" : ", ") << param_prefix(method_param_type(fd, i)) << cpp_ident(fd.params[i]);
@@ -1172,9 +1192,16 @@ private:
         const bool prev = in_method_;
         in_method_ = true;
         deferred_lets_.clear(); const_vars_.clear();  // no-value lets are scoped to this method body
+        in_assumed_fn_ = assume;
+        for (const std::string& p : fd.params) emit_probe(os, "        ", p, &p, /*parameter=*/true);
         gen_block(os, fd.body, "        ");
+        in_assumed_fn_ = false;
         in_method_ = prev;
         os << "    }\n";
+        if (assume) {
+            assumed_instantiations_.push_back(assumed_instantiation(
+                fd, has_self, "auto", method_owner_ + "::" + cpp_ident(fd.name), /*is_const=*/!mutates));
+        }
     }
 
     // Emit a call that used `name = value` keyword arguments: positional args fill the leading
@@ -1247,6 +1274,8 @@ private:
         // param becomes a concept-constrained `auto` (static dispatch). A `-> Type` hint
         // pins the return type (the C++ backend then checks every `return` against it);
         // absent, the return stays `auto`.
+        const bool assume = probes_ != nullptr && can_assume(fd, /*has_self=*/false);  // types mode only
+        if (assume) os << "template <bool " << assumed_param_ << " = false> ";
         os << fn_linkage_ << (fd.is_constexpr ? "constexpr " : "") << return_type_cpp(fd.return_type)
            << " " << cpp_ident(fd.name) << "(";
         for (std::size_t i = 0; i < fd.params.size(); ++i) {
@@ -1255,9 +1284,16 @@ private:
         os << ") {\n";
         deferred_lets_.clear(); const_vars_.clear();  // no-value lets are scoped to this function body
         return_type_hint_ = spelling_uses_width(fd.return_type) ? return_type_cpp(fd.return_type) : "";
+        in_assumed_fn_ = assume;
+        for (const std::string& p : fd.params) emit_probe(os, "    ", p, &p, /*parameter=*/true);
         gen_block(os, fd.body, "    ");
+        in_assumed_fn_ = false;
         return_type_hint_.clear();
         os << "}\n\n";
+        if (assume) {
+            assumed_instantiations_.push_back(assumed_instantiation(
+                fd, /*has_self=*/false, return_type_cpp(fd.return_type), cpp_ident(fd.name), /*is_const=*/false));
+        }
 
         // Default parameters lower to FORWARDING OVERLOADS, one per trailing-default suffix —
         // a C++ default argument on an `auto` parameter cannot drive deduction, an overload can.
@@ -1457,6 +1493,7 @@ private:
                     // a conditional assignment, fails to compile (it has no declaration in
                     // scope) — an unset variable is a bug in cheatah.
                     deferred_lets_.insert(l.name);
+                    if (probes_ != nullptr) deferred_decl_[l.name] = &s;
                     return;
                 }
                 // `constexpr let` -> a C++ `constexpr` binding AND a recorded compile-time
@@ -1511,6 +1548,7 @@ private:
                     os << indent << cx << "auto " << cpp_ident(l.name) << " = " << gen_expr(*l.value, indent)
                        << ";\n";
                 }
+                emit_probe(os, indent, l.name, &s);
                 return;
             }
             case StmtKind::Assign: {
@@ -1523,6 +1561,9 @@ private:
                     if (deferred_lets_.erase(tname)) {
                         os << indent << "auto " << cpp_ident(tname) << " = " << gen_expr(*a.value, indent)
                            << ";\n";
+                        if (const auto decl = deferred_decl_.find(tname); decl != deferred_decl_.end()) {
+                            emit_probe(os, indent, tname, decl->second);
+                        }
                         return;
                     }
                 }
@@ -1641,6 +1682,7 @@ private:
                     w.bind.empty() ? "_purr_with_" + std::to_string(with_id_++) : w.bind;
                 os << indent << "{\n";
                 os << indent << "    auto " << cpp_ident(name) << " = " << gen_expr(*w.resource) << ";\n";
+                emit_probe(os, indent + "    ", name, &s);  // a `with` that binds nothing has no id
                 gen_block(os, w.body, indent + "    ");
                 os << indent << "}\n";
                 return;
@@ -1692,6 +1734,7 @@ private:
                     os << open;
                     if (!h.var.empty()) {
                         os << ei << "    const auto& " << cpp_ident(h.var) << " = _purr_err;\n";
+                        emit_probe(os, ei + "    ", h.var, &h);
                     }
                     gen_block(os, h.body, ei + "    ");
                     os << ei << "}\n";
@@ -1937,6 +1980,7 @@ private:
                 }
                 os << indent << "for (long long " << cpp_ident(f.var) << " = " << start << "; " << cpp_ident(f.var)
                    << " < " << stop << "; ++" << cpp_ident(f.var) << ") {\n";
+                emit_probe(os, indent + "    ", f.var, static_cast<const Stmt*>(&f));
                 gen_block(os, f.body, indent + "    ");
                 os << indent << "}\n";
                 return;
@@ -1944,6 +1988,7 @@ private:
         }
         // General container iteration: for x in <list/array/…> -> range-based for.
         os << indent << "for (auto& " << cpp_ident(f.var) << " : " << gen_expr(*f.iterable) << ") {\n";
+        emit_probe(os, indent + "    ", f.var, static_cast<const Stmt*>(&f));
         gen_block(os, f.body, indent + "    ");
         os << indent << "}\n";
     }
@@ -2456,6 +2501,235 @@ private:
     bool line_directives_ = false;   // emit #line (set when source_file_ is non-empty)
     bool remove_unused_ = true;      // drop `let`s whose variable is never read (opt-out flag)
     bool emit_docs_ = false;         // re-emit .purr doc comments as Javadoc (library mode)
+
+    // ---- types mode (codegen_types) — all of it inert while probes_ is null ----
+    VariableTable* probes_ = nullptr;  // the variables to probe (the caller's table); null = off
+    std::string probe_ns_ = "purr_types_";       // the file-scope namespace holding the probe template
+    std::string assumed_param_ = "PurrAssumed";  // the flag template parameter of an assumable function
+    bool in_assumed_fn_ = false;  // emitting a function that is also instantiated from its annotations
+    std::string method_owner_;    // the struct whose methods are being emitted
+    // Functions some call gives explicit template arguments (`f<int>(x)`).
+    std::unordered_set<std::string> explicit_template_callees_;
+    // A no-value `let` awaiting its first assignment -> the statement that declared it.
+    std::unordered_map<std::string, const Stmt*> deferred_decl_;
+    // `template … name<true, …>(…);` lines collected while functions are emitted, written out
+    // at the end of the program namespace.
+    std::vector<std::string> assumed_instantiations_;
+
+    // Give the helpers names the program does not use itself — the rule the entry point follows
+    // (see run()) — and learn which functions are called with explicit template arguments.
+    void prepare_probes(const Program& prog) {
+        while (defined_names_.contains(probe_ns_)) probe_ns_ += "_";
+        while (defined_names_.contains(probes_->probe)) probes_->probe += "_";
+        while (defined_names_.contains(assumed_param_)) assumed_param_ += "_";
+        note_explicit_template_calls(prog.body);
+    }
+
+    // The probe: a variable template whose every USE is a deprecation warning that names the
+    // specialization — `probe<std::vector<long long>, 7>` — which is how the backend is made to
+    // say what it deduced, for variable 7. Used only in `static_assert`, so nothing is ever
+    // evaluated or emitted. The pragma forces the warning on and keeps it a warning: a build
+    // flag may have silenced it (-Wno-…) or promoted it to an error (-Werror).
+    void emit_probe_preamble(std::ostringstream& os) {
+        os << "#include <type_traits>\n"
+           << "namespace " << probe_ns_ << " {\n"
+           << "template <int Id> concept ProbeId = (Id >= 0);\n"
+           << "template <class T, int Id, bool Assumed = false> requires ProbeId<Id>\n"
+           << "[[deprecated]] inline constexpr bool " << probes_->probe << " = true;\n"
+           << "}  // namespace " << probe_ns_ << "\n"
+           << "#pragma GCC diagnostic warning \"-Wdeprecated-declarations\"\n\n";
+    }
+
+    // One probe naming the type of @p name, the variable @p node declares. A PARAMETER probes
+    // what it refers to: every parameter is a forwarding reference, so `decltype` alone would
+    // report one parameter as `double&` for one call and `double&&` for the next.
+    void emit_probe(std::ostringstream& os, const std::string& indent, const std::string& name,
+                    const void* node, bool parameter = false) {
+        if (probes_ == nullptr) return;
+        const int id = probes_->id_of(node);
+        if (id < 0) return;  // not a variable (a method's `self`, a `with` that binds nothing)
+        const std::string type = "decltype(" + cpp_ident(name) + ")";
+        os << indent << "static_assert(::" << probe_ns_ << "::" << probes_->probe << "<"
+           << (parameter ? "std::remove_reference_t<" + type + ">" : type) << ", " << id
+           << (in_assumed_fn_ ? ", " + assumed_param_ : "") << ">);\n";
+    }
+
+    // Whether @p fd can be instantiated from its annotations alone: every parameter (bar a
+    // method's `self`) is annotated with a concrete type, at least one of them is a template
+    // parameter in the emitted C++, and no call gives @p fd explicit template arguments — those
+    // would land on the flag parameter this adds.
+    bool can_assume(const FnDef& fd, bool has_self) const {
+        if (explicit_template_callees_.contains(fd.name)) return false;
+        bool templated = false;
+        for (std::size_t i = has_self ? 1 : 0; i < fd.params.size(); ++i) {
+            const std::string type = method_param_type(fd, i);
+            if (type.empty() || interface_names_.contains(type)) return false;  // an interface is a concept
+            if (param_prefix(type).ends_with("auto&& ")) {
+                if (type.starts_with("const ")) return false;  // `const auto&&` binds rvalues only
+                templated = true;
+            }
+        }
+        return templated;
+    }
+
+    // `template <ret> <name><true, A…>(P…) [const];` — @p fd instantiated as its annotations
+    // describe it. A template parameter takes its annotated type by lvalue reference, as a call
+    // passing a named variable would; a concretely-typed parameter keeps its declared type.
+    std::string assumed_instantiation(const FnDef& fd, bool has_self, const std::string& ret,
+                                      const std::string& name, bool is_const) const {
+        std::string targs = "true";
+        std::string params;
+        for (std::size_t i = has_self ? 1 : 0; i < fd.params.size(); ++i) {
+            const std::string type = method_param_type(fd, i);
+            std::string param = param_prefix(type);
+            if (param.ends_with("auto&& ")) {
+                param = map_type_string(type) + "&";
+                targs += ", " + param;
+            } else {
+                param.pop_back();  // the space that precedes the parameter's name
+            }
+            params += (params.empty() ? "" : ", ") + param;
+        }
+        return "template " + ret + " " + name + "<" + targs + ">(" + params + ")" + (is_const ? " const;" : ";");
+    }
+
+    void note_explicit_template_calls(const Expr* e) {
+        if (e == nullptr) return;
+        switch (e->kind) {
+            case ExprKind::Call: {
+                const auto& c = static_cast<const Call&>(*e);
+                if (!c.type_args.empty() && c.callee->kind == ExprKind::Ident) {
+                    explicit_template_callees_.insert(static_cast<const Ident&>(*c.callee).name);
+                } else if (!c.type_args.empty() && c.callee->kind == ExprKind::Member) {
+                    explicit_template_callees_.insert(static_cast<const Member&>(*c.callee).name);
+                }
+                note_explicit_template_calls(c.callee.get());
+                for (const ExprPtr& a : c.args) note_explicit_template_calls(a.get());
+                break;
+            }
+            case ExprKind::Member:
+                note_explicit_template_calls(static_cast<const Member&>(*e).object.get());
+                break;
+            case ExprKind::Index: {
+                const auto& ix = static_cast<const Index&>(*e);
+                note_explicit_template_calls(ix.object.get());
+                note_explicit_template_calls(ix.index.get());
+                for (const ExprPtr& more : ix.extra) note_explicit_template_calls(more.get());
+                break;
+            }
+            case ExprKind::Slice: {
+                const auto& sl = static_cast<const Slice&>(*e);
+                note_explicit_template_calls(sl.object.get());
+                note_explicit_template_calls(sl.start.get());
+                note_explicit_template_calls(sl.stop.get());
+                break;
+            }
+            case ExprKind::Unary:
+                note_explicit_template_calls(static_cast<const Unary&>(*e).operand.get());
+                break;
+            case ExprKind::Binary: {
+                const auto& b = static_cast<const Binary&>(*e);
+                note_explicit_template_calls(b.lhs.get());
+                note_explicit_template_calls(b.rhs.get());
+                break;
+            }
+            case ExprKind::ListLit:
+                for (const ExprPtr& el : static_cast<const ListLit&>(*e).elements) note_explicit_template_calls(el.get());
+                break;
+            case ExprKind::DictLit: {
+                const auto& d = static_cast<const DictLit&>(*e);
+                for (const ExprPtr& k : d.keys) note_explicit_template_calls(k.get());
+                for (const ExprPtr& v : d.values) note_explicit_template_calls(v.get());
+                break;
+            }
+            case ExprKind::StructInit:
+                for (const ExprPtr& v : static_cast<const StructInit&>(*e).values) note_explicit_template_calls(v.get());
+                break;
+            default:
+                break;  // literals and identifiers hold no call
+        }
+    }
+
+    void note_explicit_template_calls(const Block& body) {
+        for (const StmtPtr& sp : body) {
+            if (!sp) continue;
+            switch (sp->kind) {
+                case StmtKind::Let:
+                    note_explicit_template_calls(static_cast<const Let&>(*sp).value.get());
+                    break;
+                case StmtKind::Assign: {
+                    const auto& a = static_cast<const Assign&>(*sp);
+                    note_explicit_template_calls(a.target.get());
+                    note_explicit_template_calls(a.value.get());
+                    break;
+                }
+                case StmtKind::ExprStmt:
+                    note_explicit_template_calls(static_cast<const ExprStmt&>(*sp).expr.get());
+                    break;
+                case StmtKind::Return:
+                    note_explicit_template_calls(static_cast<const Return&>(*sp).value.get());
+                    break;
+                case StmtKind::Raise:
+                    note_explicit_template_calls(static_cast<const Raise&>(*sp).value.get());
+                    break;
+                case StmtKind::If: {
+                    const auto& n = static_cast<const If&>(*sp);
+                    note_explicit_template_calls(n.cond.get());
+                    note_explicit_template_calls(n.then_body);
+                    note_explicit_template_calls(n.else_body);
+                    break;
+                }
+                case StmtKind::While: {
+                    const auto& w = static_cast<const While&>(*sp);
+                    note_explicit_template_calls(w.cond.get());
+                    note_explicit_template_calls(w.body);
+                    break;
+                }
+                case StmtKind::For: {
+                    const auto& f = static_cast<const For&>(*sp);
+                    note_explicit_template_calls(f.iterable.get());
+                    note_explicit_template_calls(f.body);
+                    break;
+                }
+                case StmtKind::With: {
+                    const auto& w = static_cast<const With&>(*sp);
+                    note_explicit_template_calls(w.resource.get());
+                    note_explicit_template_calls(w.body);
+                    break;
+                }
+                case StmtKind::Try: {
+                    const auto& t = static_cast<const Try&>(*sp);
+                    note_explicit_template_calls(t.body);
+                    for (const Handler& h : t.handlers) {
+                        note_explicit_template_calls(h.kind.get());
+                        note_explicit_template_calls(h.body);
+                    }
+                    note_explicit_template_calls(t.finally_body);
+                    break;
+                }
+                case StmtKind::Match: {
+                    const auto& m = static_cast<const Match&>(*sp);
+                    note_explicit_template_calls(m.subject.get());
+                    for (const MatchCase& c : m.cases) {
+                        note_explicit_template_calls(c.pattern.get());
+                        note_explicit_template_calls(c.body);
+                    }
+                    break;
+                }
+                case StmtKind::FnDef: {
+                    const auto& fd = static_cast<const FnDef&>(*sp);
+                    for (const ExprPtr& d : fd.param_defaults) note_explicit_template_calls(d.get());
+                    note_explicit_template_calls(fd.body);
+                    break;
+                }
+                case StmtKind::StructDef:
+                    note_explicit_template_calls(static_cast<const StructDef&>(*sp).methods);
+                    break;
+                default:
+                    break;  // imports, enums, interfaces, raw C++, break/continue hold no call
+            }
+        }
+    }
 };
 
 } // namespace
@@ -2472,6 +2746,12 @@ CodegenResult codegen_library(const Program& program, const LibOptions& opts) {
     Codegen c;
     c.set_remove_unused(opts.remove_unused);
     return c.run_library(program, opts);
+}
+
+CodegenResult codegen_types(const Program& program, VariableTable& table) {
+    Codegen c;
+    c.set_type_probes(table);
+    return c.run(program);
 }
 
 } // namespace cheatah

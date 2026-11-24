@@ -5,6 +5,17 @@ changes between releases.
 
 ## Unreleased
 
+### Tooling
+
+- **`purrc --types` — every variable's C++ type, as JSON.** A `let` is C++ `auto`, so the type
+  lives only in the C++ compiler; this mode asks it, with one compile-only probe per variable,
+  and prints the answer: where each variable is declared, where it stops being visible, and
+  the type(s) the backend named. A generic function reports one type per distinct call; a
+  function nothing calls is instantiated from its parameter annotations. Nothing is written
+  to disk (`--stdin` takes an unsaved buffer), and the compiler it starts is supervised: its
+  own process group, a `--timeout`, and it is ended when purrc is told to stop.
+  See [purrc → Types for editors](docs/purrc.md).
+
 ## v1.11.9-alpha (2026-08-28) — kernels reach the shared device context by qualified name
 
 Biome Standard <b>0.6.5-alpha</b> — a PATCH: two members move, both additively, and this

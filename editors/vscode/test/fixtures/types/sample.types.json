@@ -1,0 +1,23 @@
+{"version": 1,
+ "functions": [
+  {"name": "Student.curved", "line": 10, "end": 13},
+  {"name": "twice", "line": 16, "end": 19},
+  {"name": "area", "line": 21, "end": 24}
+ ],
+ "variables": [
+  {"name": "bonus", "kind": "param", "line": 10, "col": 21, "end": 13, "fn": 0, "annotated": true, "types": [], "assumed": ["double"]},
+  {"name": "raised", "kind": "let", "line": 11, "col": 13, "end": 13, "fn": 0, "annotated": false, "types": [], "assumed": ["double"]},
+  {"name": "v", "kind": "param", "line": 16, "col": 10, "end": 19, "fn": 1, "annotated": false, "types": ["long long", "double"], "assumed": []},
+  {"name": "out", "kind": "let", "line": 17, "col": 9, "end": 19, "fn": 1, "annotated": false, "types": ["long long", "double"], "assumed": []},
+  {"name": "r", "kind": "param", "line": 21, "col": 9, "end": 24, "fn": 2, "annotated": true, "types": [], "assumed": ["double"]},
+  {"name": "sides", "kind": "param", "line": 21, "col": 19, "end": 24, "fn": 2, "annotated": true, "types": [], "assumed": ["long long"]},
+  {"name": "a", "kind": "let", "line": 22, "col": 9, "end": 24, "fn": 2, "annotated": false, "types": [], "assumed": ["double"]},
+  {"name": "roster", "kind": "let", "line": 26, "col": 5, "end": 39, "fn": -1, "annotated": false, "types": ["std::vector<Student>"], "assumed": []},
+  {"name": "total", "kind": "let", "line": 27, "col": 5, "end": 39, "fn": -1, "annotated": false, "types": ["double"], "assumed": []},
+  {"name": "s", "kind": "for", "line": 28, "col": 5, "end": 30, "fn": -1, "annotated": false, "types": ["Student&"], "assumed": []},
+  {"name": "i", "kind": "for", "line": 31, "col": 5, "end": 33, "fn": -1, "annotated": false, "types": ["long long"], "assumed": []},
+  {"name": "doubled", "kind": "let", "line": 34, "col": 5, "end": 39, "fn": -1, "annotated": false, "types": ["long long"], "assumed": []},
+  {"name": "wide", "kind": "let", "line": 35, "col": 5, "end": 39, "fn": -1, "annotated": false, "types": ["double"], "assumed": []},
+  {"name": "root", "kind": "let", "line": 36, "col": 5, "end": 39, "fn": -1, "annotated": false, "types": ["double"], "assumed": []},
+  {"name": "label", "kind": "let", "line": 37, "col": 5, "end": 39, "fn": -1, "annotated": true, "types": ["std::string"], "assumed": []}
+ ]}

@@ -16,6 +16,7 @@ public:
     ParseResult run() {
         ParseResult r;
         r.program.body = parse_stmts(/*in_block=*/false);
+        r.program.last_line = peek().pos.line;  // the EndOfInput token: the last line of the source
         r.diagnostics = std::move(diags_);
         return r;
     }
@@ -87,7 +88,9 @@ private:
         return body;
     }
 
-    Block parse_block() {
+    // @p end_line receives the line of the closing `}` — the last line a name declared in the
+    // block is visible on. It is left untouched when the brace is missing (already an error).
+    Block parse_block(unsigned& end_line) {
         Block body;
         if (!check(TokenKind::LBrace)) {
             error("expected '{'");
@@ -98,7 +101,7 @@ private:
         if (!check(TokenKind::RBrace)) {
             error("expected '}'");
         } else {
-            advance();  // }
+            end_line = advance().pos.line;  // }
         }
         return body;
     }
@@ -379,6 +382,7 @@ private:
                     advance();  // const
                     param_const = true;
                 }
+                f->param_pos.push_back(peek().pos);
                 f->params.push_back(advance().text);
                 // Optional `: Type` — an interface name here constrains the param;
                 // `: ndarray<float>` style generics carry their element type, and nested
@@ -426,7 +430,7 @@ private:
             advance();
             f->return_type = parse_type_string();
         }
-        f->body = parse_block();
+        f->body = parse_block(f->body_end);
         return f;
     }
 
@@ -566,6 +570,7 @@ private:
             synchronize();
             return nullptr;
         }
+        l->name_pos = peek().pos;
         l->name = advance().text;
         if (check(TokenKind::Colon)) {  // optional `: <type>` annotation
             advance();
@@ -614,7 +619,7 @@ private:
             synchronize();
             return nullptr;
         }
-        n->then_body = parse_block();
+        n->then_body = parse_block(n->then_end);
         // `elif`/`else` may sit on the next line(s) (`} \n elif …`), so skip
         // separators to look for one — but only consume them if a continuation
         // actually follows, otherwise the newline correctly ends the `if` statement.
@@ -636,7 +641,7 @@ private:
                 StmtPtr nested = parse_if_rest(cx);  // else if …
                 if (nested) n->else_body.push_back(std::move(nested));
             } else {
-                n->else_body = parse_block();
+                n->else_body = parse_block(n->else_end);
             }
         }
         return n;
@@ -679,7 +684,7 @@ private:
                     continue;
                 }
             }
-            c.body = parse_block();
+            c.body = parse_block(c.body_end);
             m->cases.push_back(std::move(c));
             skip_separators();
         }
@@ -699,7 +704,7 @@ private:
             synchronize();
             return nullptr;
         }
-        n->body = parse_block();
+        n->body = parse_block(n->body_end);
         return n;
     }
 
@@ -711,6 +716,7 @@ private:
             synchronize();
             return nullptr;
         }
+        n->var_pos = peek().pos;
         n->var = advance().text;
         if (!check_kw("in")) {
             error("expected 'in' after the loop variable");
@@ -723,7 +729,7 @@ private:
             synchronize();
             return nullptr;
         }
-        n->body = parse_block();
+        n->body = parse_block(n->body_end);
         return n;
     }
 
@@ -744,9 +750,10 @@ private:
                 synchronize();
                 return nullptr;
             }
+            n->bind_pos = peek().pos;
             n->bind = advance().text;
         }
-        n->body = parse_block();
+        n->body = parse_block(n->body_end);
         return n;
     }
 
@@ -763,13 +770,14 @@ private:
     StmtPtr parse_try() {
         advance();  // try
         auto t = std::make_unique<Try>();
-        t->body = parse_block();
+        t->body = parse_block(t->body_end);
         // One or more handlers, then an optional finally. A try with neither handles nothing and is
         // almost certainly a typo, so it is a diagnostic rather than a silently useless block.
         while (check_kw("except")) {
             advance();  // except
             Handler h;
             if (check(TokenKind::Identifier)) {
+                h.var_pos = peek().pos;
                 h.var = advance().text;
             }
             // `of` and `finally` are CONTEXTUAL, matched as bare identifiers rather than added to the
@@ -784,12 +792,12 @@ private:
                     return t;
                 }
             }
-            h.body = parse_block();
+            h.body = parse_block(h.body_end);
             t->handlers.push_back(std::move(h));
         }
         if (check_ident("finally")) {
             advance();
-            t->finally_body = parse_block();
+            t->finally_body = parse_block(t->finally_end);
             t->has_finally = true;
         }
         if (t->handlers.empty() && !t->has_finally) {

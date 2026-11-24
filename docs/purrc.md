@@ -45,6 +45,9 @@ purrc takes exactly one `.purr` input (the first non-flag argument). All flags:
 |---|---|
 | `--emit-library` | Emit an importable cheatah **library module** (a signed header, `namespace cheatah::<m>`) instead of a runnable program. Computes its own default output name. |
 | `--check` | **Type-check only**: syntax + type errors reported against the `.purr` (with source line numbers, for editors). Produces no module. |
+| `--types` | **Report every variable's C++ type** as JSON on stdout, as the C++ backend deduced it (for editors). Produces no module and writes no file. See [Types for editors](#purrc-types). |
+| `--stdin` | *(with `--types`)* Read the source text from standard input. The input path still names the document, so its imports resolve beside it; the file need not exist. This is how an editor sends an unsaved buffer. |
+| `--timeout <seconds>` | *(with `--types`)* Stop the C++ backend if it has not answered after this long (1–3600, default 30); purrc then exits 3. |
 | `--keygen <prefix>` | Standalone: generate an Ed25519 keypair (`<prefix>.key` / `<prefix>.pub`) and exit — builds nothing. |
 | `--version`, `-v` | Print the purrc version and exit. |
 | `--help`, `-h` | Print usage and exit. |
@@ -98,6 +101,74 @@ purrc reads three environment variables at run time (the rest of its configurati
 | `CHEATAH_CXXFLAGS_EXTRA` | Whitespace-separated extra compile flags, appended like repeated `--cxxflag` (biome/CMake sets this for a whole build tree). |
 | `CHEATAH_MODULE_PATH` | `:`-separated extra search roots for **signed** library modules (see [Imports](imports.html)). |
 | `CHEATAH_TRUST` | Path to a trust list of authorized Ed25519 signing keys; when set, imported library modules must carry a valid signature (strict, fail-closed). |
+
+## Types for editors {#purrc-types}
+
+A `let` lowers to C++ `auto` and a parameter to a constrained `auto&&`, so a variable's type
+exists only inside the C++ compiler. `purrc --types` asks it: the backend runs syntax-only over
+the program with one compile-only probe after each variable, and purrc prints what it named.
+purrc never infers a type itself, so the answer is exactly what the build will use.
+
+```purr
+fn twice(v) {
+    let out = v + v
+    return out
+}
+
+fn area(r: float) -> float {
+    let a = r * r
+    return a
+}
+
+let xs = [1, 2, 3]
+let b = twice(2.5)
+let c = twice(4)
+```
+
+```json
+{"version": 1,
+ "functions": [
+  {"name": "twice", "line": 1, "end": 4},
+  {"name": "area", "line": 6, "end": 9}
+ ],
+ "variables": [
+  {"name": "v", "kind": "param", "line": 1, "col": 10, "end": 4, "fn": 0, "annotated": false, "types": ["double", "long long"], "assumed": []},
+  {"name": "out", "kind": "let", "line": 2, "col": 9, "end": 4, "fn": 0, "annotated": false, "types": ["double", "long long"], "assumed": []},
+  {"name": "r", "kind": "param", "line": 6, "col": 9, "end": 9, "fn": 1, "annotated": true, "types": [], "assumed": ["double"]},
+  {"name": "a", "kind": "let", "line": 7, "col": 9, "end": 9, "fn": 1, "annotated": false, "types": [], "assumed": ["double"]},
+  {"name": "xs", "kind": "let", "line": 11, "col": 5, "end": 14, "fn": -1, "annotated": false, "types": ["std::vector<long long>"], "assumed": []},
+  {"name": "b", "kind": "let", "line": 12, "col": 5, "end": 14, "fn": -1, "annotated": false, "types": ["double"], "assumed": []},
+  {"name": "c", "kind": "let", "line": 13, "col": 5, "end": 14, "fn": -1, "annotated": false, "types": ["long long"], "assumed": []}
+ ]}
+```
+
+| Field | Meaning |
+|---|---|
+| `functions` | Each function body: `name` (`f`, or `Struct.method`), the `fn` line, and the line of its closing brace. |
+| `name`, `kind` | The variable, and how it was declared: `let`, `param`, `for`, `with` or `except`. A method's `self` is not listed. |
+| `line`, `col` | Where the name is written. Both are 1-based; `col` counts **bytes**. |
+| `end` | The last line the name is visible on: the closing brace of its block (C++ block scope). |
+| `fn` | Index into `functions`, or `-1` for top-level code. A function body does not see a top-level `let`. |
+| `annotated` | Whether the declaration spells a type. |
+| `types` | The C++ types the calls in this file give it — distinct, first seen first. A generic function has one per distinct call (`twice` above). |
+| `assumed` | The types it has when its function is instantiated from its parameter annotations. This is the only source when nothing in the file calls the function (`area` above). A reader shows `types` when there are any, otherwise `assumed`. |
+
+Both lists are empty when the backend reported nothing: the declaration does not compile yet, or
+its function has an unannotated parameter and no call, so there is no single type to report.
+
+Types are spelled the way purrc's own generated code spells them (`std::string`, `long long`,
+a program struct by its bare name). A parameter reports what it refers to, without the
+reference. GCC spells out some defaulted template arguments that clang omits.
+
+**Exit status.** `0`: the backend answered, even if the program has C++ errors (`--check` is
+what reports errors; here a broken declaration simply has no type). `1`: no answer is possible
+(the `.purr` does not parse, or an import does not resolve); stdout is empty. `3`: the backend
+could not be run or hit `--timeout`.
+
+**The backend process.** An editor runs this on every pause in typing, so purrc supervises the
+compiler it starts. The compiler leads its own process group and is killed as a group at the
+timeout and when purrc receives SIGTERM, SIGINT or SIGHUP; on Linux it is also ended by the
+kernel if purrc is killed outright. `--types` needs a POSIX system.
 
 ## See also
 
