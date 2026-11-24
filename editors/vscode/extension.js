@@ -2,9 +2,10 @@
 //
 // Adds hover documentation and autocomplete for the stdlib + builtins, driven by
 // `data/functions.json` (generated from the Doxygen XML by
-// `scripts/gen-hover-docs.py`). Highlighting, the icon theme, and the language
-// configuration remain declarative in package.json — this file only powers the
-// hover/completion providers.
+// `scripts/gen-hover-docs.py`); live errors from `purrc --check`; and each variable's
+// C++ type from `purrc --types`, as inline hints and hover. Highlighting, the icon theme,
+// and the language configuration remain declarative in package.json. Every process this
+// file starts goes through one supervised runner (see "Process supervision").
 
 const vscode = require("vscode");
 const fs = require("fs");
@@ -1146,6 +1147,14 @@ const hoverProvider = {
       }
     }
 
+    // 2c. A variable → the C++ type the backend deduced for it (see `purrc --types` below).
+    // Before the function and stdlib fallbacks, so a variable named `sum` or `len` shows its
+    // own type rather than the builtin's documentation.
+    if (!prefix) {
+      const typed = variableHover(document, position, range, word);
+      if (typed) return typed;
+    }
+
     // 3. A top-level function defined in THIS file → its nearby comment. Checked before
     // the stdlib database so a local function never shows an unrelated same-named header.
     if (!prefix && defs.functions.has(word)) {
@@ -1479,14 +1488,210 @@ const semanticProvider = {
   },
 };
 
-// ---- Diagnostics: surface compiler errors in the editor -----------------------------
-// cheatah is templated C++ with concepts + a transpiler, so the C++ backend is the source
-// of truth for "is this valid?". `purrc --check` type-checks via the backend and, thanks
-// to #line directives, reports every error against the .purr — a forgotten `let`, an
-// unresolved symbol, a wrong argument count or type. We run it on the live buffer and
-// publish the results as VS Code diagnostics.
-let diagnostics; // DiagnosticCollection
-const debounceTimers = new Map(); // uri -> timer
+// ---- Process supervision -------------------------------------------------------------
+// The extension gets everything it knows about a program's C++ from `purrc`, which in turn
+// starts the C++ compiler. Those are background processes, started every time the user
+// pauses typing, so they are never left to chance — EVERY process this extension starts goes
+// through the one runner below, which guarantees:
+//
+//   - a run is its own PROCESS GROUP, and is stopped by signalling the group. Signalling
+//     only purrc would leave the compiler it started running (it is not purrc's job to die
+//     politely when the editor kills it);
+//   - a run is over only when its group is EMPTY. When the process exits — on its own or
+//     because it was stopped — anything it started that is still there is killed, and the
+//     run does not finish (nor does the next one start) until it is gone;
+//   - one run at a time per KIND (`check`, `types`) for the whole window, so a workspace of
+//     open files never means a pile of compilers;
+//   - a newer request for the same document stops the older run and waits for it to exit
+//     before starting; a request still waiting is simply replaced;
+//   - a run that outlives its time limit or floods its output is stopped and reported as
+//     such — never mistaken for an empty (clean) answer;
+//   - cancel(document) and dispose() stop what is running and drop what is waiting.
+//
+// A stopped run resolves to `null`: there is no result, and the caller changes nothing.
+const RUN_TIMEOUT_MS = 10000;               // a run is stopped after this long
+const KILL_GRACE_MS = 500;                  // SIGTERM first; SIGKILL if it is still there
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;   // stdout + stderr of one run
+const STOP_WAIT_MS = 2000;                  // how long dispose() waits for stopped runs to exit
+const CLOSE_GRACE_MS = 250;                 // after exit, how long to wait for the pipes to close
+
+class ProcessRunner {
+  constructor(options = {}) {
+    this.timeoutMs = options.timeoutMs || RUN_TIMEOUT_MS;
+    this.killGraceMs = options.killGraceMs || KILL_GRACE_MS;
+    this.maxBytes = options.maxBytes || MAX_OUTPUT_BYTES;
+    this.stopWaitMs = options.stopWaitMs || STOP_WAIT_MS;
+    this.lanes = new Map();   // kind -> { current: run | null, waiting: Map<key, request> }
+    this.disposed = false;
+  }
+
+  // Ask for `spec.command spec.args` to run for document `key`, with `spec.input` on its
+  // stdin. Resolves when the process has ended, with
+  //   { code, signal, stdout, stderr, failed, timedOut, overflow }
+  // (`failed`: it could not be started), or with null if the run was superseded, cancelled,
+  // or never started.
+  submit(kind, key, spec) {
+    if (this.disposed) return Promise.resolve(null);
+    let lane = this.lanes.get(kind);
+    if (!lane) this.lanes.set(kind, (lane = { current: null, waiting: new Map() }));
+    return new Promise((resolve) => {
+      const replaced = lane.waiting.get(key);
+      if (replaced) replaced.resolve(null);
+      lane.waiting.delete(key);                 // re-inserted below: last asked, last in line
+      lane.waiting.set(key, { key, spec, resolve });
+      if (lane.current && lane.current.key === key) this._stop(lane.current, "superseded");
+      this._pump(lane);
+    });
+  }
+
+  // Stop whatever is running or waiting for document `key`, in every lane.
+  cancel(key) {
+    for (const lane of this.lanes.values()) {
+      const waiting = lane.waiting.get(key);
+      if (waiting) {
+        lane.waiting.delete(key);
+        waiting.resolve(null);
+      }
+      if (lane.current && lane.current.key === key) this._stop(lane.current, "cancelled");
+    }
+  }
+
+  // Stop everything. Resolves once every stopped process has exited — or after stopWaitMs,
+  // so a process that will not die cannot hold up the editor's shutdown.
+  dispose() {
+    this.disposed = true;
+    const stopping = [];
+    for (const lane of this.lanes.values()) {
+      for (const waiting of lane.waiting.values()) waiting.resolve(null);
+      lane.waiting.clear();
+      if (lane.current) {
+        stopping.push(lane.current.exited);
+        this._stop(lane.current, "cancelled");
+      }
+    }
+    return new Promise((resolve) => {
+      const giveUp = setTimeout(resolve, this.stopWaitMs);
+      Promise.all(stopping).then(() => {
+        clearTimeout(giveUp);
+        resolve();
+      });
+    });
+  }
+
+  _pump(lane) {
+    if (this.disposed || lane.current || lane.waiting.size === 0) return;
+    const [key, request] = lane.waiting.entries().next().value;
+    lane.waiting.delete(key);
+    this._start(lane, request);
+  }
+
+  _start(lane, request) {
+    const run = { key: request.key, resolve: request.resolve, child: null, chunks: { stdout: [], stderr: [] },
+                  bytes: 0, reason: null, done: false, timers: [] };
+    run.exited = new Promise((resolve) => { run.markExited = resolve; });
+    lane.current = run;
+    try {
+      run.child = cp.spawn(request.spec.command, request.spec.args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",   // its own process group (see _signal)
+      });
+    } catch (_e) {
+      this._finish(lane, run, { failed: true });
+      return;
+    }
+    const child = run.child;
+    child.on("error", () => this._finish(lane, run, { failed: true }));   // e.g. the executable is missing
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].on("data", (data) => {
+        run.bytes += data.length;
+        if (run.bytes > this.maxBytes) this._stop(run, "overflow");
+        else run.chunks[stream].push(data);
+      });
+    }
+    child.stdin.on("error", () => { /* it may exit without reading its input */ });
+    child.stdin.end(request.spec.input || "");
+    run.timers.push(setTimeout(() => this._stop(run, "timeout"), this.timeoutMs));
+    // `close` means the process is gone AND its pipes are drained. If something it started
+    // still holds a pipe open, do not wait for that forever.
+    child.on("exit", (code, signal) => {
+      if (run.reason) this._finish(lane, run, { code, signal });   // stopped: its output is not wanted
+      else run.timers.push(setTimeout(() => this._finish(lane, run, { code, signal }), CLOSE_GRACE_MS));
+    });
+    child.on("close", (code, signal) => this._finish(lane, run, { code, signal }));
+  }
+
+  _signal(child, signal) {
+    try {
+      if (process.platform === "win32") child.kill(signal);   // no process groups to signal
+      else process.kill(-child.pid, signal);                  // the whole group
+    } catch (_e) { /* already gone */ }
+  }
+
+  _stop(run, reason) {
+    if (run.done || run.reason) return;   // finished, or already being stopped
+    run.reason = reason;
+    if (!run.child || run.child.pid === undefined) return;
+    this._signal(run.child, "SIGTERM");
+    run.timers.push(setTimeout(() => this._signal(run.child, "SIGKILL"), this.killGraceMs));
+  }
+
+  // The process has exited. Its GROUP may not be empty — the compiler purrc started is in it,
+  // and a signal is only a request until the process is actually gone. Kill what is left and
+  // call `done` when no member remains (signalling an empty group fails, which is the test),
+  // or after killGraceMs so that one unkillable process cannot wedge the lane.
+  _emptyGroup(run, done) {
+    const pid = run.child ? run.child.pid : undefined;
+    if (process.platform === "win32" || pid === undefined) {
+      done();
+      return;
+    }
+    const giveUp = Date.now() + this.killGraceMs;
+    const sweep = () => {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch (_e) {
+        done();   // no such group: everything the run started is gone
+        return;
+      }
+      if (Date.now() >= giveUp) done();
+      else setTimeout(sweep, 5);
+    };
+    sweep();
+  }
+
+  _finish(lane, run, end) {
+    if (run.done) return;
+    run.done = true;
+    for (const timer of run.timers) clearTimeout(timer);
+    this._emptyGroup(run, () => {
+      if (lane.current === run) lane.current = null;
+      const stopped = run.reason === "superseded" || run.reason === "cancelled";
+      run.resolve(stopped ? null : {
+        code: end.code === undefined ? null : end.code,
+        signal: end.signal || null,
+        failed: !!end.failed,
+        timedOut: run.reason === "timeout",
+        overflow: run.reason === "overflow",
+        stdout: Buffer.concat(run.chunks.stdout).toString("utf8"),
+        stderr: Buffer.concat(run.chunks.stderr).toString("utf8"),
+      });
+      run.markExited();
+      this._pump(lane);
+    });
+  }
+}
+
+let runner = null;                       // the window's one ProcessRunner (created at activation)
+const debounceTimers = new Map();        // document key -> timer for the next run
+const lastAsked = new Map();             // document key -> the version last sent to purrc
+const DEBOUNCE_MS = 400;                 // re-run this long after the last keystroke
+
+const docKey = (document) => document.uri.toString();
+
+// Only a document the user can actually see is worth a compiler run.
+function isVisible(document) {
+  return vscode.window.visibleTextEditors.some((editor) => editor.document === document);
+}
 
 // Locate the purrc executable: the `cheatah.purrc` setting, else `<cheatah.root>/bin/purrc`,
 // else `purrc` on PATH. Returns null only if a configured path doesn't exist.
@@ -1499,8 +1704,58 @@ function purrcPath() {
     const p = path.join(root, "bin", "purrc");
     if (fs.existsSync(p)) return p;
   }
-  return "purrc"; // resolved on PATH by execFile
+  return "purrc"; // resolved on PATH by the spawn
 }
+
+// ---- The session directory -----------------------------------------------------------
+// `purrc --check` reads a file and writes its translation unit beside it, so the live buffer
+// needs a copy on disk. The copies live in ONE private directory per editor session (created
+// 0700 under a random name), each run in a sub-directory of its own that is removed the
+// moment the run ends — whatever purrc left there, and however the run ended. The session
+// directory goes at deactivation; one left by an editor that died is swept at the next start.
+const SESSION_PREFIX = "cheatah-vscode-";
+let sessionDir = null;
+
+function removeDir(dir) {
+  if (!dir) return;
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_e) { /* nothing left to do about it */ }
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";   // it exists, it just is not ours to signal
+  }
+}
+
+// Remove the session directories of editors that are no longer running. Returns how many.
+function sweepStaleSessions(tmp = os.tmpdir()) {
+  let names;
+  try { names = fs.readdirSync(tmp); } catch (_e) { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    const m = /^cheatah-vscode-(\d+)-/.exec(name);
+    if (!m || processAlive(parseInt(m[1], 10))) continue;
+    const dir = path.join(tmp, name);
+    try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || (process.getuid && st.uid !== process.getuid())) continue;
+    } catch (_e) { continue; }
+    removeDir(dir);
+    removed += 1;
+  }
+  return removed;
+}
+
+// ---- Diagnostics: surface compiler errors in the editor -----------------------------
+// cheatah is templated C++ with concepts + a transpiler, so the C++ backend is the source
+// of truth for "is this valid?". `purrc --check` type-checks via the backend and, thanks
+// to #line directives, reports every error against the .purr — a forgotten `let`, an
+// unresolved symbol, a wrong argument count or type. We run it on the live buffer and
+// publish the results as VS Code diagnostics.
+let diagnostics; // DiagnosticCollection
 
 // Parse purrc/clang stderr (`<file>:line:col: error|warning: message`) into diagnostics.
 // Note/caret lines are ignored. A raw C++ "undeclared identifier" becomes a friendly
@@ -1533,37 +1788,241 @@ function parseDiagnostics(stderr, document) {
 }
 
 function runDiagnostics(document) {
-  if (!document || document.languageId !== LANG) return;
   if (!vscode.workspace.getConfiguration("cheatah").get("diagnostics.enable", true)) {
     diagnostics.delete(document.uri);
     return;
   }
   const purrc = purrcPath();
   if (!purrc) return; // configured path missing — stay quiet (best-effort)
-  // Check the LIVE buffer (possibly unsaved) by writing it to a temp .purr. Diagnostics
-  // carry line:col which we map back onto this document regardless of the temp path.
-  const tmp = path.join(os.tmpdir(), `cheatah-check-${process.pid}-${document.version}.purr`);
+  // Check the LIVE buffer (possibly unsaved) through a private copy. Diagnostics carry
+  // line:col, which map back onto this document regardless of the copy's path.
+  const version = document.version;
+  let runDir = null;
   try {
-    fs.writeFileSync(tmp, document.getText());
+    if (!sessionDir) sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), `${SESSION_PREFIX}${process.pid}-`));
+    runDir = fs.mkdtempSync(path.join(sessionDir, "check-"));
+    fs.writeFileSync(path.join(runDir, "buffer.purr"), document.getText());
   } catch (_e) {
+    removeDir(runDir);
     return;
   }
-  cp.execFile(purrc, ["--check", tmp], { timeout: 15000 }, (_err, _stdout, stderr) => {
-    try { fs.unlinkSync(tmp); } catch (_e) { /* ignore */ }
-    // ENOENT (purrc not found) lands here with empty stderr — just clear, no nagging.
-    diagnostics.set(document.uri, parseDiagnostics(stderr || "", document));
+  runner.submit("check", docKey(document), { command: purrc, args: ["--check", path.join(runDir, "buffer.purr")] })
+    .then((result) => {
+      removeDir(runDir);   // the copy, and anything purrc wrote beside it
+      // No result, or a result for text the user has since changed or closed: change nothing.
+      if (!result || document.isClosed || document.version !== version) return;
+      // A run that was stopped did not find the file clean — it found nothing. Keep what is shown.
+      if (result.timedOut || result.overflow) return;
+      // purrc not found lands here as `failed`, with nothing to parse — just clear, no nagging.
+      diagnostics.set(document.uri, parseDiagnostics(result.failed ? "" : result.stderr, document));
+    });
+}
+
+// ---- C++ types: what the backend deduced for each variable ---------------------------
+// A `let` is C++ `auto` and a parameter is a constrained `auto&&`, so a variable's type exists
+// only inside the C++ compiler. `purrc --types` asks it — one compile-only probe per variable
+// — and answers in JSON: every variable, where it is declared, where it stops being visible,
+// and the type(s) the backend named. Nothing here infers or guesses a type.
+const typeInfo = new Map();             // document key -> { version, functions, variables }
+const hintsChanged = new vscode.EventEmitter();
+const HINT_KINDS = new Set(["let", "for", "with"]);   // declarations that get an inline hint
+const MAX_HOVER_TYPES = 6;
+
+const typesEnabled = () => vscode.workspace.getConfiguration("cheatah").get("types.enable", true);
+
+// purrc's --types document, or null if `stdout` is not one this extension understands.
+function parseTypes(stdout) {
+  try {
+    const doc = JSON.parse(stdout);
+    if (!doc || doc.version !== 1 || !Array.isArray(doc.functions) || !Array.isArray(doc.variables)) return null;
+    return { functions: doc.functions, variables: doc.variables };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Where purrc should resolve the document's imports from, beyond the document's own folder
+// (which the path already gives it): the same roots hover and Go-to-Definition search, minus
+// the headers bundled with the extension — those are for reading, purrc has the stdlib itself.
+function importRootsFor(document) {
+  const bundled = EXT_ROOT ? path.join(EXT_ROOT, "headers") : null;
+  const seen = new Set();
+  const roots = [];
+  for (const root of moduleRoots(path.dirname(document.uri.fsPath))) {
+    if (!root || root === bundled || seen.has(root)) continue;
+    seen.add(root);
+    try { if (fs.statSync(root).isDirectory()) roots.push(root); } catch (_e) { /* not there: skip */ }
+  }
+  return roots;
+}
+
+function runTypes(document) {
+  const key = docKey(document);
+  if (!typesEnabled() || document.uri.scheme !== "file") {
+    if (typeInfo.delete(key)) hintsChanged.fire();
+    return;
+  }
+  const purrc = purrcPath();
+  if (!purrc) return;
+  // The buffer goes to purrc on stdin and the answer comes back on stdout: no file is written.
+  // The path only names the document, so its imports resolve beside it.
+  const version = document.version;
+  const args = ["--types", document.uri.fsPath, "--stdin"];
+  for (const root of importRootsFor(document)) args.push("--import-root", root);
+  runner.submit("types", key, { command: purrc, args, input: document.getText() }).then((result) => {
+    if (!result || document.isClosed || document.version !== version) return;
+    // No answer (stopped, purrc missing, the .purr does not parse yet): keep the last one.
+    if (result.failed || result.timedOut || result.overflow || result.code !== 0) return;
+    const info = parseTypes(result.stdout);
+    if (!info) return;
+    info.version = version;
+    typeInfo.set(key, info);
+    hintsChanged.fire();
   });
 }
 
-// Re-check ~400ms after the last keystroke, so we don't fork purrc on every character.
-function scheduleDiagnostics(document) {
-  const key = document.uri.toString();
+// A 1-based BYTE column (how purrc counts) as a 0-based index into the line's text.
+function columnOf(lineText, byteColumn) {
+  return Buffer.from(lineText, "utf8").subarray(0, byteColumn - 1).toString("utf8").length;
+}
+
+// Where variable `v`'s name stands in `document`, or null if the text there is no longer that
+// name — the answer was computed for an earlier version of the buffer and that line has moved.
+function declarationColumn(document, v) {
+  const line = v.line - 1;
+  if (line < 0 || line >= document.lineCount) return null;
+  const text = document.lineAt(line).text;
+  const at = columnOf(text, v.col);
+  const isWord = (c) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+  if (text.substr(at, v.name.length) !== v.name || isWord(text[at - 1]) || isWord(text[at + v.name.length])) return null;
+  return at;
+}
+
+// The declaration that `word`, used on `line` (1-based), refers to — by C++ block scoping, which
+// is what the generated code has: the name must be declared at or above the line, in a block
+// still open there, in the same function (top-level code is one function of its own, so a
+// function body does not see a top-level `let`); the nearest declaration wins.
+function resolveVariable(info, word, line) {
+  let fn = -1;
+  info.functions.forEach((f, index) => { if (f.line <= line && line <= f.end) fn = index; });
+  let best = null;
+  for (const v of info.variables) {
+    if (v.name !== word || v.fn !== fn || v.line > line || line > v.end) continue;
+    if (!best || v.line > best.line || (v.line === best.line && v.col > best.col)) best = v;
+  }
+  return best;
+}
+
+// The types to show for `v`: what the file's own calls produce if there are any, otherwise
+// what the function's annotations say (`assumed`), which is all there is when nothing calls it.
+const shownTypes = (v) => (v.types.length ? v.types : v.assumed);
+
+function renderVariable(info, v) {
+  const md = new vscode.MarkdownString();
+  const types = shownTypes(v);
+  const fn = v.fn >= 0 ? info.functions[v.fn] : null;
+  if (types.length) {
+    md.appendCodeblock(types.slice(0, MAX_HOVER_TYPES).map((t) => `${t} ${v.name}`).join("\n"), "cpp");
+    if (types.length > MAX_HOVER_TYPES) md.appendMarkdown(`\n…and ${types.length - MAX_HOVER_TYPES} more.\n`);
+    if (!v.types.length) {
+      md.appendMarkdown(`\nFrom the annotations on \`${fn.name}\`: nothing in this file calls it.\n`);
+    } else if (types.length > 1) {
+      md.appendMarkdown(`\n\`${fn.name}\` is generic: one C++ type per distinct call.\n`);
+    }
+    return md;
+  }
+  // No type. Either nothing instantiates the enclosing function (it has parameters, and not one
+  // of them was given a type), or this declaration itself does not compile.
+  const params = info.variables.filter((p) => p.kind === "param" && p.fn === v.fn);
+  const uncalled = fn && params.length > 0 && params.every((p) => shownTypes(p).length === 0);
+  md.appendMarkdown(uncalled
+    ? `\`${v.name}\` has no C++ type yet: \`${fn.name}\` is generic and nothing in this file calls it.\n`
+    : `\`${v.name}\` has no C++ type yet: its declaration does not compile.\n`);
+  return md;
+}
+
+// `name = …` inside a call's parentheses names a PARAMETER of the callee (a keyword argument),
+// not the variable of that name.
+function isKeywordArgName(document, range) {
+  const line = document.lineAt(range.start.line).text;
+  if (!/^\s*=(?!=)/.test(line.slice(range.end.character))) return false;
+  let depth = 0;
+  for (const c of line.slice(0, range.start.character)) {
+    if (c === "(") depth += 1;
+    else if (c === ")") depth -= 1;
+  }
+  return depth > 0;
+}
+
+// The hover for `word` if it is a variable whose type purrc reported, else undefined.
+function variableHover(document, position, range, word) {
+  const info = typeInfo.get(docKey(document));
+  if (!info || isDesignatedInit(document, range) || isKeywordArgName(document, range)) return undefined;
+  const v = resolveVariable(info, word, position.line + 1);
+  if (!v || declarationColumn(document, v) === null) return undefined;
+  return new vscode.Hover(renderVariable(info, v), range);
+}
+
+// `let xs: std::vector<long long> = …` — the deduced type, drawn after the name of every
+// declaration that does not spell one. Parameters are left to the hover: a generic function's
+// parameter has one type per call, which is a list, not a label.
+const inlayHintsProvider = {
+  onDidChangeInlayHints: hintsChanged.event,
+  provideInlayHints(document, range) {
+    const info = typeInfo.get(docKey(document));
+    if (!info) return [];
+    const hints = [];
+    for (const v of info.variables) {
+      const line = v.line - 1;
+      if (v.annotated || !HINT_KINDS.has(v.kind) || line < range.start.line || line > range.end.line) continue;
+      const types = shownTypes(v);
+      const at = types.length ? declarationColumn(document, v) : null;
+      if (at === null) continue;
+      hints.push(new vscode.InlayHint(new vscode.Position(line, at + v.name.length), ": " + types.join(" | "),
+                                      vscode.InlayHintKind.Type));
+    }
+    return hints;
+  },
+};
+
+// ---- When to run ---------------------------------------------------------------------
+// Ask purrc about `document` — its errors and its types — unless it is not ours, not on
+// screen, or (without `force`) already asked about at this version.
+function refresh(document, force) {
+  if (!document || document.languageId !== LANG || !isVisible(document)) return;
+  const key = docKey(document);
+  if (!force && lastAsked.get(key) === document.version) return;
+  lastAsked.set(key, document.version);
+  runDiagnostics(document);
+  runTypes(document);
+}
+
+// Re-run ~400ms after the last keystroke, so we don't fork purrc on every character.
+function scheduleRefresh(document) {
+  if (!document || document.languageId !== LANG) return;
+  const key = docKey(document);
   clearTimeout(debounceTimers.get(key));
-  debounceTimers.set(key, setTimeout(() => runDiagnostics(document), 400));
+  debounceTimers.set(key, setTimeout(() => {
+    debounceTimers.delete(key);
+    refresh(document, false);
+  }, DEBOUNCE_MS));
+}
+
+// A closed document: nothing may still run for it, and nothing it produced may remain.
+function forget(document) {
+  const key = docKey(document);
+  clearTimeout(debounceTimers.get(key));
+  debounceTimers.delete(key);
+  lastAsked.delete(key);
+  if (runner) runner.cancel(key);
+  if (diagnostics) diagnostics.delete(document.uri);
+  if (typeInfo.delete(key)) hintsChanged.fire();
 }
 
 function activate(context) {
   loadDb(context);
+  sweepStaleSessions();
+  runner = new ProcessRunner();
   diagnostics = vscode.languages.createDiagnosticCollection("cheatah");
   context.subscriptions.push(
     diagnostics,
@@ -1571,16 +2030,30 @@ function activate(context) {
     vscode.languages.registerDefinitionProvider(LANG, definitionProvider),
     vscode.languages.registerCompletionItemProvider(LANG, completionProvider, "."),
     vscode.languages.registerDocumentSemanticTokensProvider(LANG, semanticProvider, semanticLegend),
-    vscode.workspace.onDidOpenTextDocument(runDiagnostics),
-    vscode.workspace.onDidSaveTextDocument(runDiagnostics),
-    vscode.workspace.onDidChangeTextDocument((e) => scheduleDiagnostics(e.document)),
-    vscode.workspace.onDidCloseTextDocument((doc) => diagnostics.delete(doc.uri))
+    vscode.languages.registerInlayHintsProvider(LANG, inlayHintsProvider),
+    vscode.window.onDidChangeVisibleTextEditors((editors) => { for (const e of editors) refresh(e.document, false); }),
+    vscode.workspace.onDidSaveTextDocument((document) => refresh(document, true)),
+    vscode.workspace.onDidChangeTextDocument((e) => scheduleRefresh(e.document)),
+    vscode.workspace.onDidCloseTextDocument(forget)
   );
-  // Check any .purr already open at activation.
-  for (const doc of vscode.workspace.textDocuments) runDiagnostics(doc);
+  // Ask about every .purr already on screen at activation.
+  for (const editor of vscode.window.visibleTextEditors) refresh(editor.document, false);
 }
 
-function deactivate() {}
+// Stop every process this extension started, and wait for them to be gone (the runner caps the
+// wait). VS Code awaits the returned promise before the extension host exits.
+function deactivate() {
+  for (const timer of debounceTimers.values()) clearTimeout(timer);
+  debounceTimers.clear();
+  lastAsked.clear();
+  typeInfo.clear();
+  const stopped = runner ? runner.dispose() : Promise.resolve();
+  runner = null;
+  return stopped.then(() => {
+    removeDir(sessionDir);
+    sessionDir = null;
+  });
+}
 
 // Drop every resolver cache — a test hook (the live extension relies on the validation/TTL
 // policies above instead).
@@ -1589,8 +2062,15 @@ function _resetResolverCaches() {
   _purrDefsCache.clear(); _headerTextCache.clear(); _symbolsCache.clear();
 }
 
+// Give `document` a types answer without running purrc — a test hook.
+function _setTypeInfo(document, info) {
+  typeInfo.set(docKey(document), { version: document.version, functions: info.functions, variables: info.variables });
+}
+
 module.exports = {
   activate, deactivate, parseDefs, loadDb, renderDoc, perfLine,
   parseImports, parseModuleVars, resolveModuleHeader, resolveExportedSymbol, parseHeaderEntity, readHeader,
   definitionProvider, hoverProvider, _resetResolverCaches,
+  ProcessRunner, sweepStaleSessions, resolveVariable, parseTypes, inlayHintsProvider,
+  _setTypeInfo, _hintsChanged: hintsChanged, _runner: () => runner,
 };

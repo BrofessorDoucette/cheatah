@@ -16,6 +16,16 @@ language (`.purr`).
   in the same `.purr` file shows the comment written above it (its "docstring"),
   with go-to-definition and completion. Enum members (`Color.RED`) hover and
   autocomplete as well.
+- **The C++ type of every variable** — an inline hint after each unannotated `let`, `for`
+  and `with … as` declaration (`let xs`*`: std::vector<long long>`*` = [1, 2, 3]`), and on
+  hover over any variable, parameters included. The types are not guessed: `purrc --types`
+  asks the C++ compiler what it deduced. A variable in a generic function lists one type per
+  distinct call; a function nothing calls is typed from its annotations, and says so.
+  Turn it off with `cheatah.types.enable`.
+- **Live errors** — the open buffer is type-checked with `purrc --check` as you type.
+- Both of those need the compiler: set `cheatah.purrc` to your `purrc` if it is not on
+  `PATH`. Each is one short supervised run — at most one of each at a time, stopped (compiler
+  included) when you type again, close the file, or quit — and only for files you can see.
 - Bracket matching, auto-closing pairs, and comment toggling for `.purr`.
 - **A cheetah 🐆 file icon for `.purr`** via the bundled **"cheatah (Seti + cheetah)"**
   file icon theme. VS Code's default *Seti* theme overrides per-language icons, so to
@@ -50,9 +60,10 @@ to see it in action.
 | `package.json` | extension manifest — registers the `cheatah` language, grammar, walkthrough |
 | `language-configuration.json` | comments, brackets, auto-closing, indentation |
 | `syntaxes/cheatah.tmLanguage.json` | the TextMate grammar (the highlighter) |
-| `extension.js` | runtime — registers the hover + autocomplete providers |
+| `extension.js` | runtime — hover, autocomplete, live errors, C++ types; supervises every process it starts |
 | `data/functions.json` | generated doc database (stdlib + builtins) the providers read |
 | `scripts/gen-hover-docs.py` | regenerates `data/functions.json` from `docs/xml` (Doxygen) |
+| `test/` | headless tests (`node test/run.js`): the providers against a stub `vscode`, process supervision against a stand-in `purrc` |
 | `walkthroughs/` | the "Get Started with cheatah" walkthrough shown on install |
 
 ## Highlighting on GitHub

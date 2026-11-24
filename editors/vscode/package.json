@@ -143,6 +143,11 @@
           "default": true,
           "description": "Show compiler error/warning squiggles in .purr files by type-checking the live buffer with `purrc --check`. Disable to turn off the language-server-style diagnostics."
         },
+        "cheatah.types.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show each variable's C++ type — an inline hint after an unannotated `let`/`for`/`with` declaration, and on hover over any variable. The types come from `purrc --types`, which asks the C++ compiler what it deduced. Disable to stop the extra compiler run. (To hide only the inline hints, use VS Code's own `editor.inlayHints.enabled`.)"
+        },
         "cheatah.importRoots": {
           "type": "array",
           "items": {

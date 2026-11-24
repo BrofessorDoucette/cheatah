@@ -13,6 +13,10 @@ generated from the same Doxygen comments as the docs site.
   "docstring"). This takes priority over the stdlib, so a local `fn` never shows
   an unrelated same-named header. Enum members (`Color.RED`) hover and complete,
   and go-to-definition jumps to the declaration in your file.
+- **C++ types** — after an unannotated `let`, `for` or `with … as` declaration the
+  editor shows the type the C++ compiler deduced (`let xs`*`: std::vector<long long>`*), and
+  hovering any variable shows it too. This needs `purrc` (the `cheatah.purrc` setting, or on
+  your `PATH`).
 
 The doc database lives in `data/functions.json`. Regenerate it after the stdlib
 docs change with:
