@@ -1151,12 +1151,14 @@ BackendRun run_supervised(const std::vector<std::string>& args, const std::strin
 
     struct sigaction stop{};
     stop.sa_handler = end_backend_and_exit;
-    static_cast<void>(::sigemptyset(&stop.sa_mask));
+    // sigemptyset is written without `::` on purpose, here and below: Apple's libc defines it as a
+    // macro, and `::` in front of a macro's expansion does not compile there.
+    static_cast<void>(sigemptyset(&stop.sa_mask));
     for (const int sig : {SIGTERM, SIGINT, SIGHUP}) static_cast<void>(::sigaction(sig, &stop, nullptr));
     // A backend that exits early closes its stdin; writing the rest must fail, not kill purrc.
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;  // NOLINT(cppcoreguidelines-pro-type-cstyle-cast): SIG_IGN is the platform's macro
-    static_cast<void>(::sigemptyset(&ignore.sa_mask));
+    static_cast<void>(sigemptyset(&ignore.sa_mask));
     static_cast<void>(::sigaction(SIGPIPE, &ignore, nullptr));
 
     std::vector<char*> argv;
@@ -1180,7 +1182,7 @@ BackendRun run_supervised(const std::vector<std::string>& args, const std::strin
 #endif
         struct sigaction dfl{};
         dfl.sa_handler = SIG_DFL;  // NOLINT(cppcoreguidelines-pro-type-cstyle-cast): SIG_DFL is the platform's macro
-        static_cast<void>(::sigemptyset(&dfl.sa_mask));
+        static_cast<void>(sigemptyset(&dfl.sa_mask));
         static_cast<void>(::sigaction(SIGPIPE, &dfl, nullptr));  // an ignored signal stays ignored across exec
         const int null = ::open("/dev/null", O_WRONLY);  // NOLINT(cppcoreguidelines-pro-type-vararg): POSIX open
         if (::dup2(to_backend[0], STDIN_FILENO) < 0 || ::dup2(null, STDOUT_FILENO) < 0 ||
@@ -1310,7 +1312,10 @@ std::string file_stamp(const fs::path& file) {
     if (ec) return {};
     const fs::file_time_type time = fs::last_write_time(file, ec);
     if (ec) return {};
-    return std::to_string(size) + " " + std::to_string(time.time_since_epoch().count()) + " " + file.string();
+    // The tick count goes through a fixed 64-bit type: libc++ counts a file's time in a 128-bit
+    // integer, which std::to_string does not take. A stamp only has to change when the file does.
+    const auto ticks = static_cast<std::int64_t>(time.time_since_epoch().count());
+    return std::to_string(size) + " " + std::to_string(ticks) + " " + file.string();
 }
 
 // Whether every file @p manifest lists still looks as it did when the prelude was built.

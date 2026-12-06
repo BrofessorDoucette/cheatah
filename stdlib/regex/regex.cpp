@@ -404,7 +404,7 @@ Pattern compile(std::string_view pattern) {
     // position with no per-position work: 0: Split(body, 1); 1: Byte(any) -> 0.
     c.emit(Inst{});
     Inst anybyte; anybyte.op = Inst::Byte;
-    for (unsigned long & cl : anybyte.cls) cl = ~std::uint64_t{0};
+    for (std::uint64_t& cl : anybyte.cls) cl = ~std::uint64_t{0};
     anybyte.x = 0;
     c.emit(anybyte);
     c.src = pattern;

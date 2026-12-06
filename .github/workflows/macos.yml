@@ -57,9 +57,12 @@ jobs:
         run: npm ci --prefix tests/fixtures || npm install --prefix tests/fixtures
 
       - name: Configure + build (debug)
+        # `-k 0`: keep building past a file that does not compile, so ONE run reports every error
+        # this platform has. Stopping at the first hid the rest: this lane went red on one line and
+        # stayed red for three months while four more errors arrived behind it, unseen.
         run: |
           cmake --preset debug
-          cmake --build --preset debug
+          cmake --build --preset debug -- -k 0
 
       - name: Tests
         # CompileRun tests are excluded here for the same reason scripts/qa_gate.sh excludes them by
@@ -82,7 +85,7 @@ jobs:
         # sanitizer flags through (cmake/Portability.cmake), so there is nothing left to dodge.
         run: |
           cmake --preset asan
-          cmake --build --preset asan
+          cmake --build --preset asan -- -k 0
       - name: ASan + UBSan
         # SYSTEM tests are excluded here, and that is deliberate rather than convenient: they spawn
         # external peers (a Node `ws` server, `openssl s_server`) and check protocol behaviour, which
